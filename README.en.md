@@ -24,7 +24,7 @@
 
 ## What Lumio SDK is
 
-Lumio SDK (npm package `@lumiogames/sdk`) is the platform SDK from [LumioGames](https://lumiogames.cn/) for H5 games that want to publish on Lumio.
+Lumio SDK (npm package `@lumiogames/sdk`) is the source-available platform SDK from [Lumio Games (lumio.games)](https://lumio.games/) for H5 games publishing on Lumio Games.
 
 Your game runs inside Lumio's play page and talks to the platform through the SDK. The platform handles sign-in; your game only gets a player ID for your game and the profile the player agrees to share. Cloud saves, leaderboards and achievements are stored by the platform, so you do not run your own server for them.
 
@@ -206,18 +206,18 @@ The entry HTML does not need to reference the platform's startup script `lumio-b
 
 To upload:
 
-1. Sign in to the [Developer Center](https://lumiogames.cn/studio/), apply as an author, create a game and fill in its details.
+1. Sign in to the [Developer Center](https://lumio.games/studio/), apply as an author, create a game and fill in its details.
 2. On the game's Versions page, choose the ZIP, enter the version number and release notes, and click Upload.
 3. When the checks finish, select the draft version and click Submit for review.
 4. See the review result and any requested changes in the version history. Submitting is not the same as going live; the live version shown in the Developer Center is what players get.
 
 ## Publish with an API key
 
-Besides uploading a ZIP by hand in the Developer Center, an AI agent or a script can publish with an author API key: one key creates the game, uploads it, edits its details, submits it for review and checks whether it went live. The essentials are below; the full guide is the platform document [author-api.md](https://lumiogames.cn/assets/studio/docs/author-api.md) (in Chinese).
+Besides uploading a ZIP by hand in the Developer Center, an AI agent or a script can publish with an author API key: one key creates the game, uploads it, edits its details, submits it for review and checks whether it went live. The essentials are below; the full guide is the platform document [author-api.md](https://lumio.games/assets/studio/docs/author-api.md) (in Chinese).
 
 **1. Get a key**
 
-- Apply as an author first, then create a key on the Developer Center's [author API keys](https://lumiogames.cn/studio/settings/credentials) page. It needs at least the five scopes below, and the game scope must be "all my games", because the game has no game key yet when you create it. You can also restrict IPs and set an expiry; the key never has more permissions than you have in your team.
+- Apply as an author first, then create a key on the Developer Center's [author API keys](https://lumio.games/studio/settings/credentials) page. It needs at least the five scopes below, and the game scope must be "all my games", because the game has no game key yet when you create it. You can also restrict IPs and set an expiry; the key never has more permissions than you have in your team.
 
   ```json
   {
@@ -289,7 +289,7 @@ On Windows you can use the platform's curl example script `author-publish.ps1`; 
 
 | Doc | Contents |
 | :-- | :-- |
-| "Docs and Lumio SDK" on the [Developer Center](https://lumiogames.cn/studio/) | Full feature reference and the author API publishing flow |
+| "Docs and Lumio SDK" on the [Developer Center](https://lumio.games/studio/) | Full feature reference and the author API publishing flow |
 | [Simulator example](examples/simulator-save-leaderboard/index.mjs) | Saves, conflicts, leaderboards, and what closed features return |
 | [LumioTemplate](https://github.com/LumioGames/LumioTemplate) | Blank game template; click Use this template to start |
 | [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) | |
@@ -304,7 +304,19 @@ Lumio SDK is source-available under the [PolyForm Shield License 1.0.0](https://
 | Star, fork, change and send pull requests; use it for learning, teaching and research | Republish it under another name or skin, or change it to connect to another platform |
 | Say "uses Lumio SDK" or "published on Lumio" in your game | Use the Lumio or LumioGames names and logos as your own brand |
 
-For any other use, contact us through the [Developer Center](https://lumiogames.cn/studio/) or the community groups above for a separate license. The English text in LICENSE is what counts.
+For any other use, contact us through the [Developer Center](https://lumio.games/studio/) or the community groups above for a separate license. The English text in LICENSE is what counts.
+
+## Lumio Games Ecosystem
+
+Lumio SDK is part of the public toolchain from [Lumio Games (lumio.games)](https://lumio.games/), an AI-Native game development platform built for commercial-grade games (China mainland mirror: [lumiogames.cn](https://lumiogames.cn/)):
+
+- **[Lumio Games](https://lumio.games/)** — Cross-platform instant-play browser game platform (China mainland: [lumiogames.cn](https://lumiogames.cn/))
+- **[Lumio Games Studio](https://lumio.games/studio/)** — Free serverless game hosting, release management, SDK docs, and author API keys
+- **[Engineering Blog](https://blog.lumio.games/)** — Game systems, AI workflows, and engineering notes (China mainland: [blog.lumiogames.cn](https://blog.lumiogames.cn/))
+- **[LGUI](https://github.com/LumioGames/LGUI)** — Engine-independent game UI framework for AI agents with browser preview and Unity export (source-available)
+- **[LumioTemplate](https://github.com/LumioGames/LumioTemplate)** — AI-coding game starter template for Claude Code, Codex, and Cursor (source-available)
+- **[Bowerbird](https://github.com/LumioGames/Bowerbird)** — Local-folder game asset manager with 3D preview and MCP server (source-available)
+- **[LumioAgentSpec](https://github.com/LumioGames/LumioAgentSpec)** — Spec-driven multi-agent development and review framework plugin (MIT)
 
 <br>
 
