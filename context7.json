@@ -1,0 +1,36 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Lumio SDK (@lumiogames/sdk)",
+  "description": "Platform SDK (@lumiogames/sdk) for HTML5/Web games published on Lumio Games (lumiogames.cn / lumio.games): sign-in state, profile consent, cloud saves with revision conflict handling, game data, leaderboards, achievements, game chat, local simulator, and Author API publishing. Works with Claude Code, Codex, Cursor, and DeepSeek Harness (DSH).",
+  "folders": [
+    "docs",
+    "examples"
+  ],
+  "excludeFolders": [
+    ".github",
+    "scripts"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE"
+  ],
+  "rules": [
+    "Always install @lumiogames/sdk@2.11.2 or newer (2.11.1+ fixes iPhone Safari and WeChat browser origin detection via location.ancestorOrigins). Node >=24.18.0 <27 is required for local dev/build.",
+    "Use connectLumioFromLaunch() from '@lumiogames/sdk' in production builds and createLumioSimulator() from '@lumiogames/sdk/simulator' only in dev/test builds guarded by a build-time flag. Never silently fall back to the simulator when production connection fails.",
+    "Always check result.ok on every async SDK call, handle failure.code ('platform.not_granted', 'platform.not_wired'), and check 'conflict' in result.value after save.write() without auto-overwriting cloud saves.",
+    "Only use capabilities open to third-party games: identity.basic, identity.profile, save, data, leaderboard, achievement, chat.game. Friends, direct messages (chat.direct), and multiplayer rooms (multiplayer.ds) are currently first-party only and return platform.not_granted.",
+    "In lumio.json, set engine: false for standard H5 games, declare exact capabilities/fields/slots, never put lumio-bootstrap.js inside the upload ZIP, and never hardcode Author API keys (lmo_api_...) in source code or packages.",
+    "Lumio SDK is source-available (not OSI open-source); commercial games built with it are permitted."
+  ],
+  "previousVersions": [
+    {
+      "tag": "v2.11.1",
+      "title": "v2.11.1"
+    },
+    {
+      "tag": "v2.10.1",
+      "title": "v2.10.1"
+    }
+  ]
+}
