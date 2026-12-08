@@ -1,0 +1,506 @@
+import type {
+  AnalyticsEvent,
+  AnalyticsTransport,
+  Args,
+  BoardQuery,
+  Capability,
+  Channel,
+  ChatListener,
+  Clip,
+  CommunityActions,
+  CommunityLink,
+  Connection,
+  Driver,
+  DriverContext,
+  Feature,
+  Handler,
+  Identity,
+  Json,
+  MaybePromise,
+  Middleware,
+  Operation,
+  Session,
+  ShareImage,
+  ShareLink,
+  UiHints,
+  Unsubscribe,
+  Value,
+} from './contract.js';
+import { AccountAchievements } from './internal/achievements.js';
+import { Lifetime } from './internal/lifetime.js';
+import { openCommunity } from './internal/community.js';
+import { SaveCoalescer, SerialQueue, snapshot } from './reliability.js';
+import { fail, mapError, ok, type Failure, type Result } from './result.js';
+
+export interface HubOptions {
+  readonly disabled?: readonly Feature[];
+  readonly middleware?: readonly Middleware[];
+  readonly fallbackLocale?: string;
+  readonly maxSaveBytes?: Readonly<Record<string, number>>;
+  readonly localUnlockedIds?: (identity: Session) => MaybePromise<readonly string[]>;
+  readonly analytics?: AnalyticsTransport;
+  readonly community?: CommunityActions;
+  readonly communityLinks?: Readonly<Record<string, CommunityLink>>;
+  readonly compliance?: Partial<
+    Record<'privacy' | 'ageTip' | 'healthTip' | 'feedback', () => MaybePromise<Result<void>>>
+  >;
+  readonly ids?: {
+    readonly slots?: Readonly<Record<string, string>>;
+    readonly achievements?: Readonly<Record<string, string>>;
+    readonly leaderboards?: Readonly<Record<string, string>>;
+  };
+}
+const stateCode = {
+  available: 'platform.error',
+  need_consent: 'platform.not_granted',
+  pending: 'feature.pending',
+  not_wired: 'platform.not_wired',
+  off: 'feature.off',
+  guest_restricted: 'user.guest',
+} as const;
+const offline: Session = Object.freeze({ connected: false, signedIn: false, playerId: null, profile: null });
+class EventList<T extends unknown[]> {
+  readonly listeners = new Set<(...args: T) => void>();
+  add(listener: (...args: T) => void): Unsubscribe {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit(...args: T): void {
+    for (const fn of [...this.listeners]) {
+      try {
+        fn(...args);
+      } catch (error) {
+        globalThis.reportError?.(error);
+      }
+    }
+  }
+}
+export class RhiHub {
+  readonly uiHints: UiHints;
+  #live?: Connection;
+  #controller?: Lifetime;
+  #starting?: Promise<Result<void>>;
+  #closed = false;
+  #session = offline;
+  #locale: string;
+  #epoch = 0;
+  #queue = new SerialQueue();
+  #achievements = this.#accountAchievements();
+  #pending = new Map<string | null, Set<string>>();
+  #eligible = false;
+  #reconciled: Promise<Result<readonly string[]>> = Promise.resolve(ok([]));
+  #changes = new EventList<[]>();
+  #sessions = new EventList<[Session]>();
+  #locales = new EventList<[string]>();
+  #disposals = new EventList<[]>();
+  #messages = new EventList<Parameters<ChatListener>>();
+  #stopChat?: Unsubscribe;
+  #muted = false;
+  #muteChanges = new EventList<[boolean]>();
+
+  constructor(
+    readonly driver: Driver,
+    private readonly options: HubOptions = {},
+  ) {
+    this.uiHints = Object.freeze({ ...driver.uiHints });
+    this.#locale = this.#defaultLocale();
+  }
+  #defaultLocale() {
+    return this.options.fallbackLocale || globalThis.navigator?.language || 'en';
+  }
+  #setLocale = (value?: string | null) => {
+    const next = value || this.#defaultLocale();
+    if (next !== this.#locale) {
+      this.#locale = next;
+      this.#locales.emit(next);
+    }
+  };
+  #setIdentity(identity: Identity) {
+    const changed = identity.signedIn !== this.#session.signedIn || identity.playerId !== this.#session.playerId;
+    this.#session = Object.freeze({
+      ...identity,
+      connected: !!this.#live,
+      profile: identity.profile ? Object.freeze({ ...identity.profile }) : null,
+    });
+    if (changed) this.#resetAccount();
+    this.#sessions.emit(this.#session);
+    this.#changes.emit();
+    if (this.#live) this.#syncChat();
+    if (this.#live) this.#syncReconcile(changed);
+  }
+  #resetAccount() {
+    this.#releaseChat();
+    this.#epoch++;
+    this.#queue = new SerialQueue();
+    this.#achievements = this.#accountAchievements();
+  }
+  #accountAchievements() {
+    const epoch = this.#epoch;
+    return new AccountAchievements(
+      () => epoch === this.#epoch,
+      this.#queue,
+      async () => {
+        const r = await this.#invoke('achievements.list');
+        if (!r.ok || !this.options.ids?.achievements) return r;
+        const logical = new Map(Object.entries(this.options.ids.achievements).map(([key, native]) => [native, key]));
+        return ok(r.value.map((item) => ({ ...item, id: logical.get(item.id) ?? item.id })));
+      },
+      (id) => this.#invoke('achievements.unlock', this.#nativeId('achievements', id)),
+      () => this.canUse('achievements.list'),
+    );
+  }
+  #nativeId(domain: 'slots' | 'achievements' | 'leaderboards', id: string) {
+    const ids = this.options.ids?.[domain];
+    return ids && Object.hasOwn(ids, id) ? ids[id]! : id;
+  }
+  #syncReconcile(identityChanged = false) {
+    const eligible = this.#session.signedIn && this.canUse('achievements.unlock');
+    const run = eligible && (!this.#eligible || identityChanged);
+    this.#eligible = eligible;
+    if (!run) return;
+    const player = this.#session.playerId;
+    const store = this.#pendingSet(player);
+    if (player !== null) {
+      for (const id of this.#pending.get(null) ?? []) store.add(id);
+      this.#pending.delete(null);
+    }
+    const epoch = this.#epoch;
+    this.#reconciled = (async () => {
+      const ids = (await this.options.localUnlockedIds?.(this.#session)) ?? [];
+      if (epoch !== this.#epoch) return fail('session.changed');
+      return this.#reconcile(ids);
+    })().catch(mapError);
+  }
+  #pendingSet(player: string | null) {
+    const set = this.#pending.get(player) ?? new Set<string>();
+    this.#pending.set(player, set);
+    return set;
+  }
+  async #unlock(id: string) {
+    if (!id.trim()) return fail('input.invalid', 'Empty achievement ID');
+    const state = this.describe('achievements.unlock');
+    if (state.state !== 'available' && state.state !== 'guest_restricted') return this.#blocked(state);
+    const pending = this.#pendingSet(this.#session.signedIn ? this.#session.playerId : null);
+    pending.add(id);
+    if (state.state !== 'available') return this.#blocked(state);
+    const result = await this.#achievements.unlock(id);
+    if (result.ok) pending.delete(id);
+    return result;
+  }
+  async #reconcile(ids: readonly string[]): Promise<Result<readonly string[]>> {
+    const epoch = this.#epoch;
+    const pending = this.#pendingSet(this.#session.signedIn ? this.#session.playerId : null);
+    for (const id of ids) pending.add(id);
+    const completed: string[] = [];
+    let firstFailure: Failure | undefined;
+    for (const id of [...pending]) {
+      if (epoch !== this.#epoch) return fail('session.changed');
+      const result = await this.#unlock(id);
+      if (result.ok) completed.push(id);
+      else firstFailure ??= result;
+    }
+    return firstFailure ?? ok(completed);
+  }
+  init(): Promise<Result<void>> {
+    if (this.#live) return Promise.resolve(ok(undefined));
+    if (this.#starting) return this.#starting;
+    this.#closed = false;
+    const controller = (this.#controller = new Lifetime());
+    const { signal } = controller;
+    const context: DriverContext = {
+      signal,
+      nativeSignal: controller.native?.signal,
+      captureSession: () => {
+        const epoch = this.#epoch;
+        return () => !signal.aborted && this.#epoch === epoch;
+      },
+      setSession: (identity) => {
+        if (!signal.aborted) this.#setIdentity(identity);
+      },
+      setLocale: (locale) => {
+        if (!signal.aborted) this.#setLocale(locale);
+      },
+      setMuted: (muted) => {
+        if (!signal.aborted && this.#muted !== muted) {
+          this.#muted = muted;
+          this.#muteChanges.emit(muted);
+        }
+      },
+      changed: () => {
+        if (!signal.aborted) {
+          this.#syncChat();
+          if (this.#live) this.#syncReconcile();
+          this.#changes.emit();
+        }
+      },
+      disconnected: () => {
+        if (!signal.aborted) this.dispose();
+      },
+      onCleanup: (fn) => {
+        if (signal.aborted) fn();
+        else signal.addEventListener('abort', fn, { once: true });
+      },
+    };
+    this.#starting = Promise.resolve()
+      .then(async () => {
+        if (signal.aborted) return fail('session.disposed');
+        const connection = await this.driver.connect(context);
+        if (signal.aborted) return fail('session.disposed');
+        this.#live = connection;
+        this.#setIdentity(this.#session);
+
+        return ok(undefined);
+      })
+      .catch((error) => {
+        if (!signal.aborted) this.dispose();
+        return mapError(error);
+      })
+      .finally(() => {
+        if (this.#controller === controller) this.#starting = undefined;
+      });
+    return this.#starting;
+  }
+  dispose(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    const controller = this.#controller;
+    this.#controller = undefined;
+    this.#starting = undefined;
+    this.#live = undefined;
+    this.#releaseChat();
+    controller?.abort();
+    this.#resetAccount();
+    this.#eligible = false;
+    this.#session = offline;
+    this.#setLocale(null);
+    if (this.#muted) {
+      this.#muted = false;
+      this.#muteChanges.emit(false);
+    }
+    this.#sessions.emit(offline);
+    this.#changes.emit();
+    this.#disposals.emit();
+  }
+  describe(feature: Feature): Capability {
+    if (this.options.disabled?.includes(feature)) return { state: 'off' };
+    const live = this.#live;
+    if (!live)
+      return this.#closed
+        ? { state: 'not_wired', reason: 'Disconnected', code: 'session.disposed' }
+        : { state: 'pending' };
+    if (
+      (feature === 'compliance.privacy' && this.uiHints.shellHandlesPrivacy) ||
+      ((feature === 'compliance.ageTip' || feature === 'compliance.healthTip') && this.uiHints.shellShowsHealthSplash)
+    )
+      return { state: 'off', reason: 'Provided by the platform shell' };
+    if (this.#presenter(feature)) return { state: 'available' };
+    if (
+      feature === 'community.link' &&
+      Object.keys(this.options.community ?? {}).some((k) => k !== 'openUrl' || this.uiHints.allowsPopups)
+    )
+      return { state: 'available' };
+    if (this.options.analytics && feature === 'analytics.track') return { state: 'available' };
+    if (this.options.analytics && feature === 'analytics.flush')
+      return { state: 'not_wired', reason: 'Managed by the configured analytics transport' };
+    const detail = live.describe?.(feature);
+    if (detail) return detail;
+    if (feature === 'session' || feature === 'locale') return { state: 'available' };
+    if (feature === 'chat.onMessage') return { state: live.onMessage ? 'available' : 'not_wired' };
+    if (feature === 'community.link' && Object.keys(live.community ?? {}).length) return { state: 'available' };
+    return { state: live.handlers[feature] ? 'available' : 'not_wired' };
+  }
+  availability(feature: Feature) {
+    return this.describe(feature).state;
+  }
+  canUse(feature: Feature) {
+    return this.availability(feature) === 'available';
+  }
+  canRequest(feature: Feature) {
+    const state = this.availability(feature);
+    return state === 'available' || state === 'need_consent';
+  }
+  onChange = (fn: () => void) => this.#changes.add(fn);
+  onSessionChange = (fn: (session: Session) => void) => this.#sessions.add(fn);
+  onDisposed = (fn: () => void) => this.#disposals.add(fn);
+  onLocaleChange = (fn: (locale: string) => void) => this.#locales.add(fn);
+  #blocked(cap: Capability) {
+    return fail(cap.code ?? stateCode[cap.state], cap.reason);
+  }
+
+  #presenter(feature: Feature) {
+    if (feature.startsWith('compliance.'))
+      return this.options.compliance?.[
+        feature.slice('compliance.'.length) as keyof NonNullable<HubOptions['compliance']>
+      ];
+  }
+  async #invoke<K extends Operation>(feature: K, ...args: Args<K>): Promise<Result<Value<K>>> {
+    const live = this.#live;
+    const epoch = this.#epoch;
+    const invoke = async (): Promise<Result<Value<K>>> => {
+      if (epoch !== this.#epoch || live !== this.#live) return fail('session.changed');
+      const cap = this.describe(feature);
+      if (!live || !(cap.state === 'available' || (feature === 'profile' && cap.state === 'need_consent')))
+        return this.#blocked(cap);
+      let handler: Handler<K> | undefined = live.handlers[feature];
+      const presenter = this.#presenter(feature);
+      if (presenter) handler = presenter as Handler<K>;
+      if (feature === 'analytics.track' && this.options.analytics) handler = this.options.analytics as Handler<K>;
+      if (feature === 'community.link' && (live.community || this.options.community)) {
+        const actions = { ...live.community, ...this.options.community };
+        if (!this.uiHints.allowsPopups) delete actions.openUrl;
+        handler = ((link: CommunityLink) => openCommunity(actions, link)) as Handler<K>;
+      }
+      if (!handler) return fail('platform.not_wired', feature);
+      const result = await handler(...args);
+      if (live !== this.#live || (feature !== 'profile' && epoch !== this.#epoch)) return fail('session.changed');
+      return result;
+    };
+    let next = invoke;
+    const ctx = { feature, driver: this.driver.id, session: this.#session };
+    for (const middleware of [...(this.options.middleware ?? [])].reverse()) {
+      const inner = next;
+      next = () => middleware(ctx, inner);
+    }
+    try {
+      return await next();
+    } catch (error) {
+      return mapError(error);
+    }
+  }
+  #queued<K extends Operation>(feature: K, ...args: Args<K>) {
+    const epoch = this.#epoch;
+    return this.#queue.run(async () =>
+      epoch === this.#epoch ? this.#invoke(feature, ...args) : fail('session.changed'),
+    );
+  }
+  #releaseChat() {
+    const stop = this.#stopChat;
+    this.#stopChat = undefined;
+    try {
+      stop?.();
+    } catch (error) {
+      globalThis.reportError?.(error);
+    }
+  }
+  #syncChat() {
+    if (this.#stopChat && !this.canUse('chat.onMessage')) this.#releaseChat();
+    if (!this.#stopChat && this.#messages.listeners.size && this.canUse('chat.onMessage')) {
+      const epoch = this.#epoch;
+      this.#stopChat = this.#live?.onMessage?.((c, m) => {
+        if (this.#epoch === epoch && this.canUse('chat.onMessage')) this.#messages.emit(c, m);
+      });
+    }
+  }
+
+  get session() {
+    return this.#session;
+  }
+  get muted() {
+    return this.#muted;
+  }
+  onMuteChange = (fn: (muted: boolean) => void) => this.#muteChanges.add(fn);
+  get locale() {
+    return this.#locale;
+  }
+  readonly profile = {
+    requestProfile: () => this.#invoke('profile'),
+    refresh: () => this.#invoke('profile.refresh'),
+    get: () => this.#session.profile ?? null,
+  };
+  readonly cloudSave = {
+    read: (slot: string) => this.#queued('cloudSave.read', this.#nativeId('slots', slot)),
+    write: (slot: string, value: Json, expectedRevision: number | null) => {
+      if (!slot || (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)))
+        return Promise.resolve(fail('input.invalid', 'Invalid slot or revision'));
+      const data = snapshot(value, this.options.maxSaveBytes?.[slot]);
+      return data.ok
+        ? this.#queued('cloudSave.write', this.#nativeId('slots', slot), data.value, expectedRevision)
+        : Promise.resolve(data);
+    },
+    coalescer: (slot: string, expectedRevision: number | null) => {
+      const epoch = this.#epoch;
+      return new SaveCoalescer(
+        async (value, rev) =>
+          epoch === this.#epoch ? this.cloudSave.write(slot, value, rev) : fail('session.changed'),
+        expectedRevision,
+      );
+    },
+  };
+  readonly achievements = {
+    list: () => (this.canUse('achievements.list') ? this.#achievements.list() : this.#invoke('achievements.list')),
+    unlock: (id: string) => this.#unlock(id),
+    reconcile: (ids: readonly string[]) => this.#reconcile(ids),
+    whenReconciled: () => this.#reconciled,
+  };
+  readonly leaderboard = {
+    submit: (board: string, score: number) =>
+      Number.isFinite(score)
+        ? this.#queued('leaderboard.submit', this.#nativeId('leaderboards', board), score)
+        : Promise.resolve(fail('input.invalid')),
+    query: (q: BoardQuery) =>
+      Number.isSafeInteger(q.limit) && q.limit > 0
+        ? this.#invoke('leaderboard.query', { ...q, board: this.#nativeId('leaderboards', q.board) })
+        : Promise.resolve(fail('input.invalid', 'limit')),
+    openView: (q: BoardQuery) =>
+      this.#invoke('leaderboard.openView', { ...q, board: this.#nativeId('leaderboards', q.board) }),
+  };
+  readonly chat = {
+    send: (channel: Channel, text: string) => this.#invoke('chat.send', channel, text),
+    history: (channel: Channel, options: { limit: number; beforeSeq?: number }) =>
+      this.#invoke('chat.history', channel, options),
+    onMessage: (fn: ChatListener) => {
+      const off = this.#messages.add(fn);
+      this.#syncChat();
+      return () => {
+        off();
+        if (!this.#messages.listeners.size) this.#releaseChat();
+      };
+    },
+  };
+  readonly share = {
+    shareLink: (p: ShareLink = {}) => this.#invoke('share.link', p),
+    shareImage: (p: ShareImage) => this.#invoke('share.image', p),
+    readLaunchInviteCode: () => this.#invoke('share.invite'),
+  };
+  readonly community = {
+    openLink: (entry: CommunityLink | string) => {
+      const link = typeof entry === 'string' ? this.options.communityLinks?.[entry] : entry;
+      return link
+        ? this.#invoke('community.link', link)
+        : Promise.resolve(fail('input.invalid', 'Unknown community entry'));
+    },
+  };
+  readonly ads = {
+    rewarded: (placement?: string) => this.#invoke('ads.rewarded', placement),
+    interstitial: (placement?: string) => this.#invoke('ads.interstitial', placement),
+    banner: (visible: boolean, placement?: string) => this.#invoke('ads.banner', visible, placement),
+  };
+  readonly friends = {
+    list: () => this.#invoke('friends.list'),
+    presence: (s: string) => this.#invoke('friends.presence', s),
+    openView: () => this.#invoke('friends.openView'),
+  };
+  readonly revisit = { check: () => this.#invoke('revisit.check'), open: () => this.#invoke('revisit.open') };
+  readonly shortcut = { add: () => this.#invoke('shortcut.add') };
+  readonly recordVideo = {
+    start: () => this.#invoke('recordVideo.start'),
+    stop: () => this.#invoke('recordVideo.stop'),
+    share: (c: Clip) => this.#invoke('recordVideo.share', c),
+  };
+  readonly purchase = { verifyOwnership: (id?: string) => this.#invoke('purchase.verifyOwnership', id) };
+  readonly compliance = {
+    privacy: () => this.#invoke('compliance.privacy'),
+    ageTip: () => this.#invoke('compliance.ageTip'),
+    healthTip: () => this.#invoke('compliance.healthTip'),
+    feedback: () => this.#invoke('compliance.feedback'),
+  };
+  readonly analytics = {
+    track: (name: string, props?: AnalyticsEvent['props']) => this.#invoke('analytics.track', { name, props }),
+    flush: () => this.#invoke('analytics.flush'),
+  };
+  readonly loading = { ready: () => this.#invoke('loading.ready') };
+  readonly gameplay = { active: (active: boolean) => this.#invoke('gameplay.active', active) };
+}
+export const createRhiHub = (driver: Driver, options?: HubOptions) => new RhiHub(driver, options);

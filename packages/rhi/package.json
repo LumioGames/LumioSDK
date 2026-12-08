@@ -1,0 +1,100 @@
+{
+  "name": "@lumiogames/rhi",
+  "version": "0.1.0",
+  "description": "Capability-based cross-platform game services and isolated platform drivers",
+  "type": "module",
+  "sideEffects": false,
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./drivers/lumio": {
+      "types": "./dist/drivers/lumio.d.ts",
+      "import": "./dist/drivers/lumio.js"
+    },
+    "./drivers/web": {
+      "types": "./dist/drivers/web.d.ts",
+      "import": "./dist/drivers/web.js"
+    },
+    "./drivers/wechat": {
+      "types": "./dist/drivers/wechat.d.ts",
+      "import": "./dist/drivers/wechat.js"
+    },
+    "./drivers/douyin": {
+      "types": "./dist/drivers/douyin.d.ts",
+      "import": "./dist/drivers/douyin.js"
+    },
+    "./drivers/taptap": {
+      "types": "./dist/drivers/taptap.d.ts",
+      "import": "./dist/drivers/taptap.js"
+    },
+    "./drivers/bilibili-mini": {
+      "types": "./dist/drivers/bilibili-mini.d.ts",
+      "import": "./dist/drivers/bilibili-mini.js"
+    },
+    "./drivers/bilibili-toy": {
+      "types": "./dist/drivers/bilibili-toy.d.ts",
+      "import": "./dist/drivers/bilibili-toy.js"
+    },
+    "./drivers/heybox": {
+      "types": "./dist/drivers/heybox.d.ts",
+      "import": "./dist/drivers/heybox.js"
+    },
+    "./drivers/steam": {
+      "types": "./dist/drivers/steam.d.ts",
+      "import": "./dist/drivers/steam.js"
+    },
+    "./drivers/crazygames": {
+      "types": "./dist/drivers/crazygames.d.ts",
+      "import": "./dist/drivers/crazygames.js"
+    },
+    "./drivers/poki": {
+      "types": "./dist/drivers/poki.d.ts",
+      "import": "./dist/drivers/poki.js"
+    },
+    "./drivers/newgrounds": {
+      "types": "./dist/drivers/newgrounds.d.ts",
+      "import": "./dist/drivers/newgrounds.js"
+    },
+    "./drivers/sim": {
+      "types": "./dist/drivers/sim.d.ts",
+      "import": "./dist/drivers/sim.js"
+    },
+    "./minigame": {
+      "types": "./dist/minigame/index.d.ts",
+      "import": "./dist/minigame/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.18.0 <27"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@lumiogames/sdk": "2.11.2"
+  },
+  "peerDependenciesMeta": {
+    "@lumiogames/sdk": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@lumiogames/sdk": "2.11.2",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

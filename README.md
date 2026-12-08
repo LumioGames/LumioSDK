@@ -99,6 +99,10 @@ npm i @lumiogames/sdk@2.11.2
 
 包要求 Node 24.18 或更高（低于 27，Node 24 或 Node 26 都可以），只在开发和构建时用到。上传的是构建好的静态文件，玩家浏览器不会读 `node_modules`。
 
+## 同一款游戏发行到多个平台
+
+仓库中的独立包 `@lumiogames/rhi` 为 Lumio、微信、抖音、TapTap、B 站、小黑盒、Steam 等宿主提供统一接口。每个发行入口只导入自己的驱动。Hub 处理资料授权、云存档冲突、成就补发、平台语言和壳 UI 提示。当前版本 `0.1.0` 可通过本地 `file:` 依赖接入。[包与运行示例](packages/rhi/README.md) · [跨平台接入与能力矩阵](docs/04-rhi-cross-platform.md)
+
 ## 功能
 
 ### 开放

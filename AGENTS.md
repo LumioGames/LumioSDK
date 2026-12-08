@@ -18,6 +18,10 @@ Concise entry for AI coding agents integrating `@lumiogames/sdk` (the source-ava
 | `@lumiogames/sdk/simulator` | In-memory local simulator: `createLumioSimulator()` |
 | `@lumiogames/sdk/adapters` | Lightweight adapters for Cocos, Phaser, Godot, and Unity |
 
+## Cross-platform game services
+
+Use the independent [@lumiogames/rhi package](packages/rhi/README.md) when one game targets multiple stores. Import `createRhiHub` from the package root and one driver from `@lumiogames/rhi/drivers/<id>` in the target entry. Game modules receive the configured Hub. For Lumio install the optional `@lumiogames/sdk@2.11.2` peer and declare native capabilities in `lumio.json`. Check `hub.canRequest('profile')` for consent UI, preserve save conflicts and follow `hub.uiHints`. Build and test from `packages/rhi` with `npm ci && npm test`. See the [RHI integration guide](docs/04-rhi-cross-platform.md).
+
 ## Local Simulator Quick Verification
 
 Run the included Node example to test cloud saves, revision conflict handling, leaderboards, and capability errors without signing in:

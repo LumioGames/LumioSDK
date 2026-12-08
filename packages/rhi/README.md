@@ -1,0 +1,70 @@
+# @lumiogames/rhi
+
+Lumio Cross-Platform RHI SDK 把平台会话、存档、成就、排行榜、聊天、分享等服务封装成同一套 TypeScript 接口。每个发行目标的入口静态导入一个驱动，业务模块接收同一个 Hub。包版本为 `0.1.0`，使用 ESM，随包提供类型声明。
+
+## 本地接入
+
+在采用 Node 24.18+ 或 26 的游戏项目中运行以下命令，把路径替换为本地检出的目录。
+
+```sh
+npm install --save-exact file:/path/to/LumioSDK/packages/rhi
+```
+
+Lumio 发行目标另行安装 `npm install --save-exact @lumiogames/sdk@2.11.2`。其余驱动可以独立安装和运行。包内的 `dist/` 可直接用于 `file:` 依赖。
+
+```js
+import { createRhiHub } from '@lumiogames/rhi';
+import { createLumioDriver } from '@lumiogames/rhi/drivers/lumio';
+
+const hub = createRhiHub(createLumioDriver(), {
+  ids: { leaderboards: { score: 'stats.bestScore' } },
+  maxSaveBytes: { progress: 32768 },
+});
+const connected = await hub.init();
+if (!connected.ok) throw new Error(connected.detail ?? connected.code);
+const page = await hub.leaderboard.query({ board: 'score', scope: 'global', period: 'all', kind: 'top', limit: 10 });
+if (page.ok) console.table(page.value.entries);
+else console.warn(page.code);
+```
+
+Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.ready()`，卸载时调用 `hub.dispose()`。授权按钮由 `hub.canRequest('profile')` 决定，玩家点击后调用 `hub.profile.requestProfile()`。使用 `hub.describe(feature)` 获取不可用原因。
+
+## 独立入口
+
+| 入口 | 用途 |
+| --- | --- |
+| `@lumiogames/rhi` | `createRhiHub`、`Driver`、`Result<T>`、中间件、`SerialQueue`、`SaveCoalescer`、`ChatDraft`、`ChatTimeline` |
+| `@lumiogames/rhi/drivers/<id>` | 生产驱动 `lumio`、`web`、`wechat`、`douyin`、`taptap`、`bilibili-mini`、`bilibili-toy`、`heybox`、`steam`、`crazygames`、`poki`、`newgrounds` |
+| `@lumiogames/rhi/drivers/sim` | 显式选择的本地内存驱动，支持账号切换和故障注入 |
+| `@lumiogames/rhi/minigame` | wx-like 命名空间、原生回调、生命周期、广告、录屏和开放数据域适配 |
+
+## 运行内存示例
+
+在本包目录运行，可以看到一次成功写入和一次完整的冲突返回。
+
+```sh
+node --input-type=module <<'JS'
+import { createRhiHub } from '@lumiogames/rhi';
+import { createSimDriver } from '@lumiogames/rhi/drivers/sim';
+const hub = createRhiHub(createSimDriver());
+try {
+  const connected = await hub.init();
+  if (!connected.ok) throw new Error(connected.code);
+  console.log(await hub.cloudSave.write('progress', {level: 1}, null));
+  console.log(await hub.cloudSave.write('progress', {level: 2}, null));
+} finally {
+  hub.dispose();
+}
+JS
+```
+
+## 构建和验证
+
+```sh
+npm ci
+npm run build
+npm test
+npm pack --dry-run
+```
+
+构建清理并重新生成 ESM 和 `.d.ts`。测试运行产物，包含冻结版 SDK 门面、平台契约、独立消费者安装、类型检查和浏览器 bundle 隔离。完整能力矩阵、声明示例与 QA 对照见[跨平台接入指南](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md)。使用条款见[包内许可](LICENSE)。

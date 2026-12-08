@@ -1,0 +1,17 @@
+import { type Driver, type Feature, type Friend, type Identity, type PlayerProfile } from '../contract.js';
+import { type FailureCode } from '../result.js';
+export interface SimOptions {
+    readonly playerId?: string;
+    readonly signedIn?: boolean;
+    readonly profile?: PlayerProfile;
+    readonly locale?: string;
+    readonly inviteCode?: string;
+    readonly friends?: readonly Friend[];
+    readonly owned?: readonly string[];
+    readonly fault?: (feature: Feature) => FailureCode | undefined;
+}
+export interface SimDriver extends Driver {
+    setSession(identity: Identity): void;
+    setLocale(locale: string): void;
+}
+export declare function createSimDriver(options?: SimOptions): SimDriver;
