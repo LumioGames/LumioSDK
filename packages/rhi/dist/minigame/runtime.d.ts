@@ -1,4 +1,5 @@
-import { type BoardQuery, type CommunityActions, type Driver, type DriverContext, type Handlers, type Identity, type MaybePromise, type UiHints } from '../contract.js';
+import { type BoardQuery, type Connection, type Operation, type ViewHandle, type ViewportMetrics, type ShareLink, type ScoreExtra, type CommunityActions, type Driver, type DriverContext, type Handlers, type Identity, type MaybePromise, type UiHints } from '../contract.js';
+import { type RegionalAnalyticsOptions } from '../analytics.js';
 import { type Result } from '../result.js';
 export interface LaunchInfo {
     scene?: string | number;
@@ -9,18 +10,37 @@ export interface MiniOptions {
     readonly namespace?: object;
     readonly uiHints?: Partial<UiHints>;
     readonly adUnits?: Partial<Record<'rewarded' | 'interstitial' | 'banner', string>>;
+    readonly rewardedPlacements?: Readonly<Record<string, string>>;
     readonly bannerStyle?: Record<string, number>;
     readonly button?: {
         text?: string;
         style?: Record<string, string | number>;
     };
-    readonly analyticsEndpoint?: string;
+    readonly analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
+    readonly analyticsHeaders?: RegionalAnalyticsOptions['headers'];
+    readonly encodeAnalytics?: RegionalAnalyticsOptions['encode'];
+    readonly passiveShare?: () => ShareLink & {
+        imageUrl?: string;
+    };
+    readonly inviteParam?: string;
+    readonly recordDurationSeconds?: number;
     readonly resolveLogin?: (response: Readonly<Record<string, unknown>>) => MaybePromise<Identity>;
+    /** Game-localized strings for the matching open-data subdomain. */
+    readonly openDataLabels?: () => Readonly<Record<string, string>>;
+    /** Preserve the field names and value format of already-published open-data scores. */
+    readonly openDataScores?: (board: string, score: number, extra?: ScoreExtra) => readonly {
+        key: string;
+        value: string;
+        order?: number;
+    }[];
     /** Implement using the game's open-data subdomain and its canvas protocol. */
-    readonly openDataView?: (context: object, view: BoardQuery | 'friends') => MaybePromise<Result<void>>;
+    readonly openDataView?: (context: object, view: BoardQuery | 'friends') => MaybePromise<Result<void | ViewHandle>>;
 }
 export declare const miniErrors: {
     readonly '1004': "ad.no_fill";
+    readonly '21112': "platform.not_wired";
+    readonly '21500': "platform.not_granted";
+    readonly '21105': "platform.error";
     readonly '21101': "user.guest";
     readonly '10601': "user.guest";
     readonly '1005': "platform.not_granted";
@@ -30,18 +50,28 @@ export declare const miniErrors: {
 };
 /** Access vendor methods with their receiver. Register cleanup for every callback subscription. */
 export declare class MiniRuntime {
+    #private;
     readonly ns: object;
     readonly ctx: DriverContext;
     readonly options: MiniOptions;
     launch: LaunchInfo;
     readonly cold: LaunchInfo;
     identity: Identity;
+    metrics: ViewportMetrics;
+    beforeLogin?: () => Promise<Result<void>>;
+    loginSuccess?: (reply: Record<string, unknown>) => boolean;
     constructor(ns: object, ctx: DriverContext, options: MiniOptions);
+    read<T>(name: string): T | undefined;
+    updateViewport(resize?: {
+        windowWidth?: number;
+        windowHeight?: number;
+    }): void;
+    on<A extends unknown[]>(event: string, callback: (...args: A) => unknown): () => void;
     has(name: string): boolean;
     invoke<T>(name: string, ...args: unknown[]): T;
     call<T = Record<string, unknown>>(name: string, args?: object): Promise<Result<T>>;
     wait<T>(start: (done: (r: Result<T>) => void, reject: (e: unknown) => void) => void): Promise<Result<T>>;
-    login(): Promise<void>;
+    login(): Promise<Result<void>>;
     setIdentity(identity: Identity): void;
 }
 interface UserInfoReply {
@@ -52,10 +82,12 @@ interface UserInfoReply {
     errMsg?: string;
 }
 export declare function nativeButton(rt: MiniRuntime, method: string, extra?: object): Promise<Result<UserInfoReply>>;
-export declare function profileHandler(rt: MiniRuntime, button: boolean): Handlers;
+export declare function profileHandler(rt: MiniRuntime, button: boolean, method?: string, args?: object): Handlers;
 export declare function miniDriver(id: string, namespace: string, options: MiniOptions, bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
+    describe?: Connection['describe'];
+    gated?: readonly Operation[];
 }, hints?: Partial<UiHints>): Driver;
 export declare function completed<T>(pending: Promise<Result<T>>): Promise<Result<void>>;
 export {};

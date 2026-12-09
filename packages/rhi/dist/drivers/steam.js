@@ -1,5 +1,7 @@
 import { embeddedHints, } from '../contract.js';
-import { fail, ok } from '../result.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { localHandlers, memoryStorage } from '../internal/local.js';
+import { mapError, ok } from '../result.js';
 const languages = {
     schinese: 'zh-CN',
     tchinese: 'zh-TW',
@@ -33,19 +35,64 @@ const languages = {
     swedish: 'sv',
 };
 function result(r) {
-    return r.ok ? ok(r.value) : fail('platform.error', r.error);
+    return r.ok ? ok(r.value) : mapError(new Error(r.error));
 }
 export function createSteamDriver(bridge, hints = {}) {
     return {
         id: 'steam',
         uiHints: { ...embeddedHints, shellControlsFullscreen: false, allowsPopups: true, ...hints },
         async connect(ctx) {
-            const status = await bridge.status();
-            if (!status.ok)
-                throw new Error(status.error);
-            ctx.setSession({ signedIn: true, playerId: status.playerId ?? null });
-            ctx.setLocale(languages[status.language]);
-            const handlers = {};
+            const status = await Promise.resolve()
+                .then(() => bridge.status())
+                .catch((e) => ({ ok: false, error: String(e) }));
+            let language = status.ok ? status.language : undefined;
+            const resolveLocale = () => language && (languages[language] ?? language);
+            const handlers = browserRuntime(ctx, { locale: resolveLocale });
+            if (status.ok && bridge.onLanguageChange) {
+                try {
+                    ctx.onCleanup(bridge.onLanguageChange((value) => {
+                        language = value;
+                        ctx.setLocale(resolveLocale());
+                    }));
+                }
+                catch {
+                    // Older preloads can expose the subscription while Steam callbacks are unavailable.
+                }
+            }
+            if (status.ok)
+                ctx.setSession({ signedIn: true, playerId: status.playerId ?? null, profile: status.profile });
+            const unwrap = (r) => {
+                if (!r.ok)
+                    throw new Error(r.error);
+                return r.value;
+            };
+            if (bridge.readPreference && bridge.writePreference)
+                Object.assign(handlers, localHandlers({
+                    get: async (key) => unwrap(await bridge.readPreference(key)),
+                    set: async (key, value) => unwrap(await bridge.writePreference(key, value)),
+                    remove: bridge.removePreference
+                        ? async (key) => unwrap(await bridge.removePreference(key))
+                        : undefined,
+                }));
+            if (!handlers['storage.get'])
+                Object.assign(handlers, localHandlers(memoryStorage()));
+            if (bridge.getProfile && status.ok)
+                handlers.profile = handlers['profile.refresh'] = async () => {
+                    const r = result(await bridge.getProfile());
+                    if (r.ok)
+                        ctx.setSession({ signedIn: true, playerId: status.playerId ?? null, profile: r.value });
+                    return r;
+                };
+            if (status.ok && status.profile && !handlers.profile)
+                handlers.profile = () => ok(status.profile);
+            if (bridge.submitScore)
+                handlers['leaderboard.submit'] = async (...args) => result(await bridge.submitScore(...args));
+            if (bridge.queryLeaderboard)
+                handlers['leaderboard.query'] = async (q) => result(await bridge.queryLeaderboard(q));
+            if (bridge.saveScreenshot)
+                handlers['media.saveImage'] = async (image) => result(await bridge.saveScreenshot(image));
+            if (bridge.markTimeline)
+                handlers['recordVideo.mark'] = async (kind) => result(await bridge.markTimeline(kind));
             if (bridge.unlockAchievement)
                 handlers['achievements.unlock'] = async (id) => result(await bridge.unlockAchievement(id));
             if (bridge.listAchievements)
@@ -64,6 +111,10 @@ export function createSteamDriver(bridge, hints = {}) {
                 };
             return {
                 handlers,
+                storageKind: bridge.readPreference && bridge.writePreference ? 'local' : 'memory',
+                autoCloud: status.ok && status.cloudApp !== undefined && status.cloudAccount !== undefined
+                    ? status.cloudApp && status.cloudAccount
+                    : undefined,
                 community: bridge.openUrl
                     ? {
                         openUrl: async (l) => {
@@ -72,9 +123,13 @@ export function createSteamDriver(bridge, hints = {}) {
                         },
                     }
                     : {},
-                describe: (f) => f.startsWith('cloudSave.')
-                    ? { state: 'not_wired', reason: 'Steam Auto-Cloud synchronizes configured files' }
-                    : undefined,
+                describe: (f) => !status.ok &&
+                    !f.startsWith('storage.') &&
+                    !['community.link', 'locale', 'session', 'fullscreen.toggle', 'orientation.request'].includes(f)
+                    ? { state: 'not_wired', reason: status.error }
+                    : f.startsWith('cloudSave.')
+                        ? { state: 'not_wired', reason: 'Steam Auto-Cloud synchronizes configured files' }
+                        : undefined,
             };
         },
     };

@@ -1,4 +1,4 @@
-import { type Driver } from '../contract.js';
+import { type DecodeLegacyEnvelope, type Driver, type ShareOptions } from '../contract.js';
 interface User {
     username: string;
     profilePictureUrl?: string;
@@ -13,6 +13,8 @@ export interface CrazyGamesSdk {
     game: {
         gameplayStart(): void;
         gameplayStop(): void;
+        loadingStart?(): void;
+        loadingStop?(): void;
         settings?: Settings;
         addSettingsChangeListener?(fn: (s: Settings) => void): void;
         removeSettingsChangeListener?(fn: (s: Settings) => void): void;
@@ -21,6 +23,9 @@ export interface CrazyGamesSdk {
     };
     user?: {
         isUserAccountAvailable: boolean;
+        systemInfo?: {
+            locale?: string;
+        };
         getUser(): Promise<User | null>;
         showAuthPrompt(): Promise<User | null>;
         addAuthListener?(fn: (u: User | null) => void): void;
@@ -28,6 +33,7 @@ export interface CrazyGamesSdk {
     };
     ad?: {
         requestAd(kind: 'midgame' | 'rewarded', cb: {
+            adStarted(): void;
             adFinished(): void;
             adError(e: unknown): void;
         }): void;
@@ -41,7 +47,9 @@ export interface CrazyGamesSdk {
         setItem(k: string, v: string): void;
     };
 }
-export interface CrazyGamesOptions {
+export interface CrazyGamesOptions extends ShareOptions {
+    window?: Window;
+    decodeLegacyEnvelope?: DecodeLegacyEnvelope;
     sdk?: CrazyGamesSdk;
     copy?: (text: string) => Promise<void>;
 }

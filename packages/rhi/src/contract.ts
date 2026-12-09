@@ -9,7 +9,78 @@ export interface Capability {
   readonly reason?: string;
   readonly code?: FailureCode;
 }
+export type Region = 'cn' | 'global' | 'overseas';
+export type PrivacyPolicy = 'platform' | 'required' | 'none';
+export type Orientation = 'portrait' | 'landscape';
+export interface Insets {
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly left: number;
+}
+/** Dimensions and insets are logical (CSS) pixels. DPR only scales the backing store. */
+export interface ViewportMetrics {
+  readonly width: number;
+  readonly height: number;
+  readonly dpr: number;
+  readonly insets: Insets;
+}
+export type StorageKind = 'local' | 'account' | 'memory' | 'unavailable';
+export type AudioInterruption = 'begin' | 'end';
+/** Runtime services exposed by every hub. Mutations report the native outcome through Result. */
+export interface RhiRuntime {
+  readonly locale: string;
+  onLocaleChange(fn: (language: string) => void): Unsubscribe;
+  readonly storage: {
+    readonly kind: StorageKind;
+    get(key: string): Promise<Result<string | null>>;
+    set(key: string, value: string): Promise<Result<void>>;
+    remove(key: string): Promise<Result<void>>;
+  };
+  readonly preferences: {
+    get(key: string): Promise<Result<Json>>;
+    set(key: string, value: Json): Promise<Result<void>>;
+    remove(key: string): Promise<Result<void>>;
+  };
+  readonly viewport: { readonly metrics: ViewportMetrics };
+  onViewportChange(fn: (metrics: ViewportMetrics) => void): Unsubscribe;
+  readonly orientation: {
+    readonly current: Orientation;
+    request(value: Orientation | 'auto'): Promise<Result<void>>;
+    onChange(fn: (value: Orientation) => void): Unsubscribe;
+  };
+  readonly fullscreen: {
+    readonly isSupported: boolean;
+    readonly isActive: boolean;
+    toggle(active?: boolean): Promise<Result<void>>;
+    onChange(fn: (active: boolean) => void): Unsubscribe;
+  };
+  readonly lifecycle: {
+    readonly visible: boolean;
+    onPause(fn: () => void): Unsubscribe;
+    onResume(fn: () => void): Unsubscribe;
+    onVisibilityChange(fn: (visible: boolean) => void): Unsubscribe;
+    onBlur(fn: () => void): Unsubscribe;
+    onAudioInterruption(fn: (phase: AudioInterruption) => void): Unsubscribe;
+    onBack(fn: () => void): Unsubscribe;
+  };
+  readonly muted: boolean;
+  onMuteChange(fn: (muted: boolean) => void): Unsubscribe;
+}
+export type ViewHandle =
+  | { readonly mode: 'native' }
+  | {
+      readonly mode: 'canvas';
+      draw(
+        context: { drawImage(image: any, x: number, y: number, w: number, h: number): void },
+        area: { x: number; y: number; w: number; h: number },
+      ): void;
+      page(delta: number): void;
+      close(): void;
+    };
 export interface UiHints {
+  readonly privacy?: PrivacyPolicy;
+  readonly homeProminent?: boolean;
   readonly shellControlsFullscreen: boolean;
   readonly shellShowsHealthSplash: boolean;
   readonly shellHandlesPrivacy: boolean;
@@ -41,6 +112,8 @@ export interface SaveSlot {
   readonly updatedAt: number;
   readonly writer?: string;
 }
+export type DecodeLegacyEnvelope = (data: Json, slot: string) => SaveSlot | undefined;
+export type ScoreExtra = Readonly<Record<string, Json>>;
 export type SaveWrite = { readonly revision: number } | { readonly conflict: SaveSlot | null };
 export interface Achievement {
   readonly id: string;
@@ -100,8 +173,26 @@ export interface ShareImage {
   readonly path?: string;
   readonly dataUrl?: string;
 }
-export type ShareOutcome = 'opened' | 'shared' | 'copied' | 'saved' | 'requested';
-export type CommunityAction = 'openUrl' | 'copyUrl' | 'showQr' | 'gameClub' | 'serviceChat' | 'followAccount';
+export type ImageSaveOutcome = 'saved' | 'requested' | 'cancelled';
+export interface ShareOptions {
+  readonly publicUrl?: string;
+  readonly inviteParam?: string;
+}
+export interface SharePost {
+  readonly title?: string;
+  readonly text?: string;
+  readonly image?: ShareImage;
+}
+export type ShareOutcome = 'opened' | 'shared' | 'copied' | 'requested';
+export type CommunityAction =
+  | 'openUrl'
+  | 'copyUrl'
+  | 'showQr'
+  | 'gameClub'
+  | 'serviceChat'
+  | 'followAccount'
+  | 'appreciation'
+  | 'openPost';
 export interface CommunityLink {
   readonly action: CommunityAction;
   readonly url?: string;
@@ -111,10 +202,13 @@ export interface CommunityReceipt {
   readonly action: CommunityAction;
   readonly fallbackFrom?: CommunityAction;
 }
-export type CommunityActions = Partial<Record<CommunityAction, (link: CommunityLink) => MaybePromise<Result<void>>>>;
+export type CommunityActions = Partial<
+  Record<CommunityAction, (link: CommunityLink) => MaybePromise<Result<void>>>
+>;
 export interface Clip {
   readonly id: string;
   readonly durationMs?: number;
+  readonly marks?: readonly { readonly kind: string; readonly atMs: number }[];
 }
 export interface Friend {
   readonly playerId: string;
@@ -126,19 +220,30 @@ export interface AnalyticsEvent {
   readonly props?: Readonly<Record<string, string | number | boolean>>;
 }
 export type Delivery = 'submitted' | 'queued' | 'delivered';
-export type AnalyticsTransport = (event: AnalyticsEvent) => MaybePromise<Result<Delivery>>;
+export type AnalyticsTransport = (event: AnalyticsEvent, region?: Region) => MaybePromise<Result<Delivery>>;
 
 /** Each signature describes the successful payload. Every public asynchronous call wraps it in Result. */
 export interface Operations {
+  'storage.get': (key: string) => string | null;
+  'storage.set': (key: string, value: string) => void;
+  'storage.remove': (key: string) => void;
+  'orientation.request': (orientation: Orientation | 'auto') => void;
+  'fullscreen.toggle': (active: boolean) => void;
+  'media.saveImage': (image: ShareImage) => ImageSaveOutcome;
+  'share.copyLink': (link: ShareLink) => ShareOutcome;
+  'share.post': (post: SharePost) => ShareOutcome;
+  'community.getPost': () => unknown;
+  'community.qrCode': () => string;
+  'haptics.impact': (style: 'light' | 'medium' | 'heavy') => void;
   profile: () => PlayerProfile;
   'profile.refresh': () => PlayerProfile | null;
   'cloudSave.read': (slot: string) => SaveSlot | null;
   'cloudSave.write': (slot: string, value: Json, expectedRevision: number | null) => SaveWrite;
   'achievements.list': () => readonly Achievement[];
   'achievements.unlock': (id: string) => 'unlocked' | 'already';
-  'leaderboard.submit': (board: string, score: number) => ScoreReceipt;
+  'leaderboard.submit': (board: string, score: number, extra?: ScoreExtra) => ScoreReceipt;
   'leaderboard.query': (query: BoardQuery) => BoardPage;
-  'leaderboard.openView': (query: BoardQuery) => void;
+  'leaderboard.openView': (query: BoardQuery) => ViewHandle;
   'chat.send': (channel: Channel, text: string) => ChatReceipt;
   'chat.history': (channel: Channel, options: { limit: number; beforeSeq?: number }) => readonly ChatMessage[];
   'share.link': (link: ShareLink) => ShareOutcome;
@@ -149,14 +254,15 @@ export interface Operations {
   'ads.interstitial': (placement?: string) => 'finished';
   'ads.banner': (visible: boolean, placement?: string) => void;
   'friends.list': () => readonly Friend[];
-  'friends.openView': () => void;
+  'friends.openView': () => ViewHandle;
   'friends.presence': (text: string) => void;
   'revisit.check': () => boolean;
   'revisit.open': () => void;
   'shortcut.add': () => void;
-  'recordVideo.start': () => void;
+  'recordVideo.start': (options?: { durationSeconds?: number }) => void;
+  'recordVideo.mark': (kind: string) => void;
   'recordVideo.stop': () => Clip;
-  'recordVideo.share': (clip: Clip) => ShareOutcome;
+  'recordVideo.share': (clip: Clip, link?: ShareLink) => ShareOutcome;
   'purchase.verifyOwnership': (productId?: string) => boolean;
   'compliance.privacy': () => void;
   'compliance.ageTip': () => void;
@@ -180,25 +286,42 @@ export interface DriverSignal {
   removeEventListener(type: 'abort', fn: () => void): void;
 }
 export interface DriverContext {
+  readonly region?: Region;
+  setViewport(metrics: ViewportMetrics, orientation?: Orientation): void;
+  setOrientation(orientation: Orientation): void;
+  setFullscreen(active: boolean): void;
+  setVisibility(visible: boolean, source?: string): void;
+  setFocus(focused: boolean, source?: string): void;
+  audioInterruption(phase: AudioInterruption): void;
+  back(): boolean;
   readonly signal: DriverSignal;
   readonly nativeSignal?: HostInstance<'AbortSignal'>;
   /** A predicate tied to this connection and the current player, for multi-step native operations. */
   captureSession(): () => boolean;
   setSession(identity: Identity): void;
   setLocale(locale: string | null | undefined): void;
-  setMuted(muted: boolean): void;
+  setMuted(muted: boolean, source?: string): void;
   changed(): void;
   disconnected(): void;
   onCleanup(cleanup: Unsubscribe): void;
 }
 export interface Connection {
   readonly handlers: Handlers;
-  describe?(feature: Feature): Capability | undefined;
+  readonly storageKind?: StorageKind;
+  readonly autoCloud?: boolean;
+  prepare?(feature: Operation): Promise<Result<void>> | undefined;
+  describe?(feature: Feature, query?: BoardQuery): Capability | undefined;
   onMessage?(listener: ChatListener): Unsubscribe;
   readonly community?: CommunityActions;
 }
 export interface Driver {
   readonly id: string;
+  /** The host owns all capabilities and transports, including negative capability decisions. */
+  readonly exclusive?: boolean;
+  /** Limit community actions to the host's own implementation. */
+  readonly nativeCommunityOnly?: boolean;
+  readonly externalAnalytics?: boolean;
+  readonly privacyForExternalAnalytics?: boolean;
   readonly uiHints: UiHints;
   connect(context: DriverContext): MaybePromise<Connection>;
 }

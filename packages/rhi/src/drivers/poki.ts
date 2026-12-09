@@ -1,4 +1,7 @@
-import { embeddedHints, type Driver, type Handlers } from '../contract.js';
+import { embeddedHints, type Driver, type Handlers, type ShareOptions } from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { clipboard, copyLink, inviteFrom } from '../internal/share.js';
 import { gameplay } from '../internal/gameplay.js';
 import { fail, ok } from '../result.js';
 
@@ -12,20 +15,25 @@ export interface PokiSdk {
   shareableURL?(params: Record<string, string>): Promise<string>;
   getURLParam?(name: string): string | null;
 }
-export interface PokiOptions {
+export interface PokiOptions extends ShareOptions {
+  window?: Window;
   sdk?: PokiSdk;
   copy?: (url: string) => Promise<void>;
 }
 export function createPokiDriver(options: PokiOptions = {}): Driver {
   return {
     id: 'poki',
-    uiHints: embeddedHints,
+    uiHints: { ...embeddedHints, shellHandlesPrivacy: true },
+    externalAnalytics: false,
     async connect(ctx) {
       const sdk: PokiSdk | undefined = options.sdk ?? Reflect.get(globalThis, 'PokiSDK');
       if (!sdk) throw new Error('platform.not_wired');
       await sdk.init();
       let busy = false;
+      const win = options.window ?? globalThis.window;
       const handlers: Handlers = {
+        ...browserRuntime(ctx, { window: win, fullscreen: false }),
+        ...browserStorage(win),
         'gameplay.active': gameplay(
           () => sdk.gameplayStart(),
           () => sdk.gameplayStop(),
@@ -40,10 +48,15 @@ export function createPokiDriver(options: PokiOptions = {}): Driver {
           if (busy) return fail('ad.not_ready');
           busy = true;
           try {
-            return (await sdk.rewardedBreak!(() => ctx.setMuted(true))) ? ok('rewarded') : fail('ad.no_fill');
+            let started = false;
+            const rewarded = await sdk.rewardedBreak!(() => {
+              started = true;
+              ctx.setMuted(true, 'ad');
+            });
+            return rewarded ? ok('rewarded') : fail(started ? 'ad.closed_early' : 'ad.no_fill');
           } finally {
             busy = false;
-            ctx.setMuted(false);
+            ctx.setMuted(false, 'ad');
           }
         };
       if (sdk.commercialBreak)
@@ -51,23 +64,28 @@ export function createPokiDriver(options: PokiOptions = {}): Driver {
           if (busy) return fail('ad.not_ready');
           busy = true;
           try {
-            await sdk.commercialBreak!(() => ctx.setMuted(true));
+            await sdk.commercialBreak!(() => ctx.setMuted(true, 'ad'));
             return ok('finished');
           } finally {
             busy = false;
-            ctx.setMuted(false);
+            ctx.setMuted(false, 'ad');
           }
         };
-      const copy = options.copy ?? globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
-      if (sdk.shareableURL && copy)
+      const copy = options.copy ?? clipboard(win?.navigator, win?.document);
+      if (copy && options.publicUrl) handlers['share.copyLink'] = handlers['share.link'] = copyLink(options, copy);
+      if (!options.publicUrl && sdk.shareableURL && copy)
         handlers['share.link'] = async (p) => {
-          const url = await sdk.shareableURL!(p.inviteCode ? { inv: p.inviteCode } : {});
+          const url = await sdk.shareableURL!(
+            p.inviteCode ? { [options.inviteParam ?? 'inv']: p.inviteCode } : {},
+          );
           if (!url) return fail('platform.error', 'Empty invitation URL');
           await copy(url);
           return ok('copied');
         };
-      if (sdk.getURLParam) handlers['share.invite'] = () => ok(sdk.getURLParam!('inv'));
-      return { handlers };
+      if (sdk.getURLParam)
+        handlers['share.invite'] = () => ok(inviteFrom((k) => sdk.getURLParam!(k), options.inviteParam));
+      handlers['share.copyLink'] ??= handlers['share.link'];
+      return { handlers, storageKind: browserStorageKind(win) };
     },
   };
 }

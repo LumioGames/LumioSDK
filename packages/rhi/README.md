@@ -1,6 +1,6 @@
 # @lumiogames/rhi
 
-Lumio Cross-Platform RHI SDK 把平台会话、存档、成就、排行榜、聊天、分享等服务封装成同一套 TypeScript 接口。每个发行目标的入口静态导入一个驱动，业务模块接收同一个 Hub。包版本为 `0.1.0`，使用 ESM，随包提供类型声明。
+Lumio Cross-Platform RHI SDK 把平台会话、存档、成就、排行榜、聊天、分享等服务封装成同一套 TypeScript 接口。每个发行目标的入口静态导入一个驱动，业务模块接收同一个 Hub。包版本为 `0.2.0`，使用 ESM，随包提供类型声明。
 
 ## 本地接入
 
@@ -33,10 +33,20 @@ Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.
 
 | 入口 | 用途 |
 | --- | --- |
-| `@lumiogames/rhi` | `createRhiHub`、`Driver`、`Result<T>`、中间件、`SerialQueue`、`SaveCoalescer`、`ChatDraft`、`ChatTimeline` |
-| `@lumiogames/rhi/drivers/<id>` | 生产驱动 `lumio`、`web`、`wechat`、`douyin`、`taptap`、`bilibili-mini`、`bilibili-toy`、`heybox`、`steam`、`crazygames`、`poki`、`newgrounds` |
+| `@lumiogames/rhi` | `createRhiHub`、`composeDrivers`、`createRegionalAnalytics`、`RhiRuntime`、`Driver`、`Result<T>`、中间件、`SerialQueue`、`SaveCoalescer`、`ChatDraft`、`ChatTimeline` |
+| `@lumiogames/rhi/drivers/<id>` | 生产驱动 `lumio`、`web`、`wechat`、`douyin`、`taptap`、`bilibili-mini`、`bilibili-toy`、`heybox`、`steam`、`crazygames`、`poki`、`newgrounds`、`xiaohongshu`、`reddit-devvit`、`capacitor-mobile` |
 | `@lumiogames/rhi/drivers/sim` | 显式选择的本地内存驱动，支持账号切换和故障注入 |
 | `@lumiogames/rhi/minigame` | wx-like 命名空间、原生回调、生命周期、广告、录屏和开放数据域适配 |
+
+## 0.2 运行时与迁移
+
+- 用 `hub.locale`、`onLocaleChange` 和 `viewport.metrics` 初始化语言与布局。订阅 `onViewportChange` 处理旋转、安全区变化。`orientation.request` 与 `fullscreen.toggle` 返回宿主结果。
+- `hub.preferences.get/set/remove` 异步读写 JSON，`hub.storage` 读写原始字符串，`storage.kind` 指明使用本机、账号、内存或不可用后端。小红书使用异步 miniTool；YouTube 入口传 `createWebDriver({host:'youtube-playables'})`。
+- 用 `hub.lifecycle` 订阅暂停、恢复、可见性、失焦及音频中断，用 `onMuteChange` 控制游戏混音。广告结束时，后台状态仍会保持静音。
+- 保存按钮改调 `media.saveImage`，区分 `saved/requested/cancelled`。分享按钮继续调 `share.shareImage`。门户配置 `publicUrl` 和 `inviteParam`，小游戏可配置 `passiveShare`。
+- `leaderboard.submit(board,score,extra?)` 支持附加数据，`describe('leaderboard.query',q)` 可探测查询组合。`openView` 返回原生或共享画布句柄。录屏可设置时长、调用 `mark(kind)` 并带邀请码分享。
+- 历史 KV 云档保留 revision，自定义格式可用 `decodeLegacyEnvelope` 转换。`composeDrivers` 为允许的主驱动补充能力。`createRegionalAnalytics` 按地区分流并维护每个 endpoint 的 Umami 缓存。
+- 小红书按版本和白名单开放能力。Reddit 服务端将同源 POST 接至 `handleDevvitRequest`。移动端注入 `MobilePlugins`，桌面注入 `SteamBridge`。接口映射、接线示例及隐私配置见[跨平台接入指南](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md)。
 
 ## 运行内存示例
 

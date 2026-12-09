@@ -1,6 +1,9 @@
 import { embeddedHints, } from '../contract.js';
+import { localHandlers, memoryStorage } from '../internal/local.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
 import { fail, ok } from '../result.js';
 export function createSimDriver(options = {}) {
+    const storage = memoryStorage();
     const players = new Map();
     const boards = new Map();
     const chat = new Map();
@@ -11,7 +14,7 @@ export function createSimDriver(options = {}) {
         playerId: options.playerId ?? 'sim_player',
         profile: options.profile,
     };
-    let locale = options.locale ?? 'en';
+    let locale = options.locale;
     const setSession = (next) => {
         identity = next;
         for (const ctx of contexts)
@@ -19,7 +22,7 @@ export function createSimDriver(options = {}) {
     };
     return {
         id: 'sim',
-        uiHints: embeddedHints,
+        uiHints: { ...embeddedHints, privacy: 'required' },
         setSession,
         setLocale(next) {
             locale = next;
@@ -33,6 +36,7 @@ export function createSimDriver(options = {}) {
             ctx.onCleanup(() => {
                 contexts.delete(ctx);
             });
+            let marks = [], started = 0;
             let recording = false, clip = 0;
             const player = () => {
                 const key = identity.playerId ?? '';
@@ -44,6 +48,15 @@ export function createSimDriver(options = {}) {
                 return data;
             };
             const handlers = {
+                ...browserRuntime(ctx, { locale: () => locale }),
+                ...localHandlers(storage),
+                'media.saveImage': () => ok('saved'),
+                'recordVideo.mark': (kind) => {
+                    if (!recording || !kind)
+                        return fail('input.invalid');
+                    marks.push({ kind, atMs: Date.now() - started });
+                    return ok(undefined);
+                },
                 profile() {
                     const profile = identity.profile ?? { nickname: 'Sim Player', avatarUrl: null };
                     setSession({ ...identity, profile });
@@ -122,13 +135,15 @@ export function createSimDriver(options = {}) {
                     if (recording)
                         return fail('platform.error', 'Busy');
                     recording = true;
+                    started = Date.now();
+                    marks = [];
                     return ok(undefined);
                 },
                 'recordVideo.stop': () => {
                     if (!recording)
                         return fail('platform.error', 'No recording');
                     recording = false;
-                    return ok({ id: String(++clip) });
+                    return ok({ id: String(++clip), durationMs: Date.now() - started, marks: [...marks] });
                 },
                 'recordVideo.share': (c) => (clip > 0 && c.id === String(clip) ? ok('opened') : fail('input.invalid')),
                 'purchase.verifyOwnership': (id) => ok(!!id && (options.owned ?? []).includes(id)),
@@ -152,13 +167,16 @@ export function createSimDriver(options = {}) {
                 injectFault(key);
             return {
                 handlers,
+                storageKind: 'memory',
                 onMessage(fn) {
                     listeners.add(fn);
                     return () => {
                         listeners.delete(fn);
                     };
                 },
-                describe(f) {
+                describe(f, q) {
+                    if (f === 'leaderboard.query' && q && ((q.period ?? 'all') !== 'all' || q.cursor))
+                        return { state: 'not_wired' };
                     if (!identity.signedIn &&
                         (f.startsWith('cloudSave.') ||
                             f.startsWith('achievements.') ||

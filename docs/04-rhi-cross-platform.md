@@ -1,6 +1,6 @@
 # Lumio Cross-Platform RHI SDK
 
-`@lumiogames/rhi@0.1.0` 面向要把同一款游戏发行到多个宿主的团队。游戏使用 Hub 的能力状态和结果码绘制 UI，发行入口负责选择驱动、提供平台 SDK 和填写后台配置。驱动接受通用的 JSON、资源标识和平台回执，游戏进度模型、分数单位、成就触发条件和本地化文案都由游戏定义。[安装和可运行示例](../packages/rhi/README.md)
+`@lumiogames/rhi@0.2.0` 面向要把同一款游戏发行到多个宿主的团队。游戏使用 Hub 的能力状态和结果码绘制 UI，发行入口负责选择驱动、提供平台 SDK 和填写后台配置。驱动接受通用的 JSON、资源标识和平台回执，游戏进度模型、分数单位、成就触发条件和本地化文案都由游戏定义。[安装和可运行示例](../packages/rhi/README.md)
 
 ## 发行入口与平台配置
 
@@ -41,6 +41,27 @@ export const hub = createRhiHub(createLumioDriver({ nativeAnalytics: true }), {
 
 Lumio 将已声明且尚未授权的 `identity.profile` 映射为 `need_consent`。查看资料用 `hub.profile.get()`，主动刷新用 `hub.profile.refresh()`，授权必须在玩家操作时调用 `requestProfile()`。只有授权投影才能更新昵称和头像，拒绝和换号会清掉缓存；短期授权只保留在会话中并设过期上限。头像服务不可用但已有昵称授权时可单独使用昵称。RHI 默认沿用底层连接预算。如需缩短启动等待，可传 `connectTimeoutMs` 单独限制握手；迟到的连接会被释放。冻结版 2.11.2 对普通桥接请求有 15 秒上限，资料授权超时返回 `net.timeout`，玩家可以重新发起。
 
+## 通用运行时与新增 API 速查
+
+| 入口 | 返回、订阅或参数 |
+| --- | --- |
+| `hub.locale`、`onLocaleChange(fn)` | 宿主语言规范成连字符，Web 同步 HTML lang。宿主无语言时使用 Web 语言或回退值；`fallbackLocale` 可覆盖地区默认值，`region:'cn'` 对应 zh-CN，海外对应 en。 |
+| `storage.get/set/remove`、`storage.kind` | 异步字符串 KV。不存在返回 `ok(null)`，已保存空串返回 `ok('')`。kind 区分 `local/account/memory/unavailable`。用 `storagePrefix` 划分键空间。 |
+| `preferences.get/set/remove` | JSON 偏好复用 KV。读取失败、损坏 JSON 和存储禁用返回失败。写入前快照支持 false、0、空数组、嵌套对象及 null。 |
+| `viewport.metrics`、`onViewportChange(fn)` | 逻辑像素宽高、dpr 及四边 insets。游戏按可用矩形布局，画布 backing store 再乘 DPR。 |
+| `orientation.current/onChange/request` | 读取 portrait/landscape，可请求 portrait、landscape 或 auto。宿主事件确认实际方向。 |
+| `fullscreen.isSupported/isActive/toggle/onChange` | toggle 接受目标布尔值，省略时反转；是否进入全屏以宿主状态为准。 |
+| `lifecycle.visible/onVisibilityChange/onPause/onResume/onBlur/onAudioInterruption/onBack` | 音频中断为 begin/end。前五类事件也可直接从 Hub 订阅。Android 有返回监听时交给游戏处理。每个监听返回退订函数。 |
+| `muted`、`onMuteChange(fn)` | 宿主静音、前后台、失焦、广告和音频中断分别持有静音；最后一个原因解除时恢复。 |
+| `media.saveImage(image)` | `saved` 表示宿主确认保存，`requested` 表示已请求下载，`cancelled` 表示玩家取消。拒权、失败保留失败码。 |
+| `share.shareImage/shareLink/copyLink/readLaunchInviteCode/post` | 分享只返回实际的打开、提交、复制或系统分享结果。公开 URL 由发行入口指定。`inviteParam` 可自定义，读取兼容 inv/invite。postNote 用 `share.post({title,text,image})`。 |
+| `leaderboard.submit(board,score,extra?)`、`describe('leaderboard.query',q)` | 额外字段随调用传入，`extra.nickname` 只在玩家同意公开时填写。查询前可按榜、范围、周期判断可用性。 |
+| `leaderboard.openView(q)`、`friends.openView()` | 返回 `{mode:'native'}` 或 `{mode:'canvas',draw,page,close}`。游戏绘制共享画布、翻页与关闭；Hub 销毁时释放句柄。 |
+| `revisit.homeProminent`、`revisit.check/open` | 前者用于抖音首页常客礼入口，后者区分实际侧边栏启动和打开宿主入口。热启动触发 Hub 变更通知。 |
+| `recordVideo.start({durationSeconds})/mark(kind)/stop()/share(clip,link?)` | mark 记录本次录制相对毫秒，stop 返回 clip，分享可附 inviteCode。Steam 将 mark 交给原生时间线。 |
+| `community.getPost()/qrCode()/openLink(...)`、`haptics.impact(style)` | 帖子、二维码、关注作者、赞赏与原生触感按宿主能力检测。 |
+| `composeDrivers(primary,fallback)`、`createRegionalAnalytics(options)` | 组合按操作补缺。统计按地区选择 endpoint，支持 encode、headers 及逐 endpoint 的 Umami cache。 |
+
 ## 存档、成就和排行榜
 
 `cloudSave.read(slot)` 返回 `Result<SaveSlot | null>`。新槽用 `null` 作为预期版本。写入值本身可以是 JSON `null`、空对象或空数组，需通过槽对象的存在判断是否有记录。Lumio 的未写入占位仅在值是空对象、revision 是 0 且更新时间为 0 或缺省时归一为空槽。
@@ -73,11 +94,11 @@ async function autosave(snapshot: import('@lumiogames/rhi').Json) {
 | --- | --- |
 | 聊天 | `chat.send(channel, text)` 返回服务端序号，可带完整消息。`history(channel,{limit,beforeSeq?})` 和 `onMessage((channel,msg) => …)` 提供真实昵称。`ChatTimeline.upsert(channel,msg)` 按频道和序号更新，包括同序号回显。关闭面板时调用退订函数。 |
 | 输入框 | 用 `ChatDraft.text` 保存输入，表单提交和软键盘完成都调用 `draft.submit(text => hub.chat.send('global', text))`。失焦保留文本，发送成功清理同一份草稿。 |
-| 分享 | `share.shareLink({title,text,url,inviteCode})`、`share.shareImage({file,path,dataUrl,title})`、`share.readLaunchInviteCode()`。成功值区分面板打开 `opened`、已请求 `requested`、完成系统分享 `shared`、复制 `copied` 和保存 `saved`。Web 使用公开游戏 URL，避免把含启动凭据的 iframe 地址分享给玩家。 |
+| 分享 | `share.shareLink({title,text,url,inviteCode})`、`share.shareImage({file,path,dataUrl,title})`、`share.readLaunchInviteCode()`。成功值区分面板打开 `opened`、已请求 `requested`、完成系统分享 `shared`、复制 `copied`。Web 使用公开游戏 URL，避免把含启动凭据的 iframe 地址分享给玩家。 |
 | 社区 | 在 `communityLinks` 中按发行目标配置命名入口，调用 `community.openLink('group')`。内置动作或注入的 `community` 回调支持 `openUrl`、`copyUrl`、`showQr`、`gameClub`、`serviceChat`、`followAccount`。首选操作失败且有链接及剪贴板能力时尝试复制，返回 `{action:'copyUrl',fallbackFrom:…}`；复制失败保留失败码。 |
 | 广告 | `ads.rewarded(placement?)` 只有完成回执才发奖。`interstitial(placement?)` 返回广告流程结束；宿主可跳过展示。`banner(visible, placement?)` 控制横幅。小游戏需配置真实广告位。 |
 | 社交和回访 | `friends.list()`、`friends.presence(text)`、`friends.openView()`、`revisit.check()`、`revisit.open()`、`shortcut.add()`。 |
-| 录屏与购买 | `recordVideo.start()/stop()/share(clip)`，以及 `purchase.verifyOwnership(productId?)`。所有权验证成功可以返回 `false`。 |
+| 录屏与购买 | `recordVideo.start(options?)/mark(kind)/stop()/share(clip,link?)`，以及 `purchase.verifyOwnership(productId?)`。所有权验证成功可以返回 `false`。 |
 | 合规和壳 | `compliance.privacy()/ageTip()/healthTip()/feedback()`；可用 `HubOptions.compliance` 接入游戏展示函数。首次渲染读取只读 `uiHints` 中的 `shellControlsFullscreen`、`shellShowsHealthSplash`、`shellHandlesPrivacy`、`allowsPopups`、`allowsDownloads`。 |
 | 埋点、声音和加载 | `analytics.track(name, props?)` 走 `HubOptions.analytics` 或驱动传输。Lumio 的 `nativeAnalytics: true` 将事件提交给原生 SDK，回执为 `submitted`；`analytics.flush()` 返回底层批次的 `accepted` 与 `dropped`。需要自行上传时，传输完成再返回 `delivered`。用 `loading.ready()` 标记首帧，`gameplay.active(boolean)` 标记实际游玩区间，`muted` 和 `onMuteChange` 同步宿主静音。 |
 
@@ -85,23 +106,102 @@ async function autosave(snapshot: import('@lumiogames/rhi').Json) {
 
 ## 各驱动的接入条件
 
-| 子路径尾名 | 工厂及宿主能力 |
-| --- | --- |
-| `lumio` | `createLumioDriver()` 静态使用可选 peer 的正式入口。资料、云档、成就、全服总榜 top/around、公屏/房间聊天、分享/举报面板、可选原生埋点。手动加载模式在首帧完成后调用 `loading.ready()`。 |
-| `web` | `createWebDriver({publicUrl})` 使用 Web Share 和剪贴板，动态读取语言。文件分享按 `canShare` 判定，`saveImage` 可注入具有真实完成回执的保存实现。嵌入页默认关闭弹窗和下载。 |
-| `wechat` | `createWechatDriver()` 使用 `wx`，原生资料/反馈按钮、分享、托管榜单数据、开放数据域视图、隐私授权、客服/游戏圈、录屏与广告。 |
-| `douyin` | `createDouyinDriver()` 使用 `tt`，原生关系榜面板、上榜分区、资料、图片/视频分享、录屏、侧边栏、快捷方式与广告。 |
-| `taptap` | `createTaptapDriver({shareTemplateId})` 使用 `tap`，模板分享、原生资料按钮、LeaderboardManager 顶部及附近查询、广告。 |
-| `bilibili-mini` | `createBilibiliMiniDriver()` 使用 `bl`，按回调分享、带排序值的托管榜单、开放数据域、资料、侧边栏及激励视频。 |
-| `bilibili-toy` | `createBilibiliToyDriver({sdk})` 或全局 `toy`。探测 `isSupport`，使用云存储、数字榜、用户资料和页面分享；图片通过专用接口或真实相册保存回执处理。 |
-| `heybox` | `createHeyboxDriver(hbSDK)` 由发行入口导入官方 SDK。授权资料、邀请分享、当前窗口截图、16 KiB 云键值和可分页排行榜。可配置审核通过的 `analyticsEndpoint`。 |
-| `steam` | `createSteamDriver(bridge)` 注入桌面原生桥接，支持成就、Rich Presence、系统浏览器及所有权验证。Steam Auto-Cloud 由发行配置同步指定文件，RHI 槽接口报告原因。 |
-| `crazygames` | `createCrazyGamesDriver()` 使用 `CrazyGames.SDK`，支持账号变化、数据、游戏时段、静音、邀请与广告；横幅需提供实际容器 ID。[宿主账号接口](https://docs.crazygames.com/sdk/html5-v2/user/) |
-| `poki` | `createPokiDriver()` 使用 `PokiSDK`，上报加载及游玩时段，按 rewarded break 的布尔回执发奖。[宿主事件文档](https://developers.poki.com/guide/sdk-overview) |
-| `newgrounds` | `createNewgroundsDriver({appId})` 使用公开应用 ID、启动会话及组件网关。数字 ID 对应 Medal、ScoreBoard 和 CloudSave。 |
-| `sim` | `createSimDriver(options)` 用于本地和测试。显式设置测试账号、故障及所有权，调用驱动的 `setSession`、`setLocale` 可驱动测试。 |
+| 驱动 | 宿主调用与配置 | 玩家可见的结果 |
+| --- | --- | --- |
+| `lumio` | 正式 `connectLumioFromLaunch`，可选 peer 固定 2.11.2。使用 session、players、save、leaderboard、achievements、chat、overlay、loading 和可选 analytics。 | 公开总榜 top/around、授权昵称、带 revision 的存档、真实聊天序号。跨域下载可显式传 `allowsDownloads`；壳提供静音事件时接 `onMuteChange`。 |
+| `web` | Web Share、Clipboard、`execCommand('copy')`、可注入 `manualCopy`，以及浏览器 fullscreen、orientation、CSS 安全区、localStorage。 | `publicUrl` 优先，文件分享受 `canShare` 和 Permissions Policy 约束。PNG 下载返回 `requested`。YouTube Playables 入口传 `host:'youtube-playables'` 使用内存偏好和壳隐私。 |
+| `wechat` | wx 胶囊转发、原生资料/反馈/游戏圈按钮、客服、相册、开放数据域、`getGameRecorder`、CustomAd、插屏与激励。可启用 `weData:true`。 | `requirePrivacyAuthorize` 拒绝返回 `user.denied_privacy`。录屏分享按毫秒高光区间剪至合计 60 秒并附邀请参数，`reportEvent` 返回 `submitted`。 |
+| `douyin` | tt 隐私检查与授权后登录、`getUserProfile`、原生榜、`openFeedback`、`openAwemeUserProfile`、侧边栏、快捷方式、相册、广告、`getGameRecorderManager`。 | 仅有 `onNeedPrivacyAuthorization` 的版本由玩家点资料触发原生授权。已绑定官号由宿主打开。首页提示随 `onShow` 刷新。录像短于 3 秒返回 `input.invalid`。原生剪辑缓存实际路径，分享重试复用。[小游戏授权事件](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/api/javascript-api/open-capacity/authorization/tt-need-privacy-auth) |
+| `taptap` | tap 非阻塞登录、模板分享、相册、原生按钮、广告。FileSystemManager 与 CloudSaveManager 处理归档。LeaderboardManager 使用 callback、friends/public、重置榜 ID、可选 `periodToken`。 | 单档上限 10 MiB，限频返回 `rate.limited`。正整数上榜，同次提交总榜与配置的周期榜。顶部查询可翻页，附近榜最多 25 条。[存档](https://developer.taptap.cn/minigameapidoc/dev/tutorial/open-capabilities/cloud-save-tutorial/) · [榜单](https://developer.taptap.cn/minigameapidoc/dev/api/open-api/leaderboard/LeaderboardManager.loadLeaderboardScores/) |
+| `bilibili-mini` | bl.login、`getUserInfo({lang:'zh_CN'})`、`createFeedbackButton`、相册、可取消分享、带 order 的托管成绩、开放数据域、复访及激励广告。 | 受保护接口等待登录回执，其余 UI 可先使用。录屏以宿主已接通的能力为准。 |
+| `bilibili-toy` | `toy.isSupport` 逐项探测容器、云 KV、数字榜、`getMyRank`、资料、分享、相册、`navigate`、`getQrCode`。 | 容器状态驱动安全区、转屏和沉浸模式。307044 最多退避两次，默认 800/1600 ms。本人排名按榜与周期缓存 30 秒，提交后失效。传 `authorId` 打开 UP 主页，`community.qrCode()` 读取页面二维码。 |
+| `heybox` | 默认 local 调用 `user.getInfo`。cloud.storage、cloud.leaderboard、share、user、post 分别承接云档、榜单、分享、关注/赞赏和帖子。 | 底部避让 57 px。调用方可提交已获同意的 `extra.nickname`；不支持 extra 时仅在明确参数错误后降级。PC 原生面板不可用时复制邀请链接。server 模式需显式提供换票函数。[身份流程](https://docs.xiaoheihe.cn/hb_sdk/guide/auth) |
+| `crazygames` | `CrazyGames.SDK.user.systemInfo.locale`、账号监听、SDK.data、game settings、邀请、广告及横幅。 | 广告在 `adStarted` 才占用静音。拒绝外部统计仍可使用 SDK.data；空键与损坏数据分别处理。 |
+| `poki` | PokiSDK 的加载/游玩事件、`rewardedBreak`、`commercialBreak`、原生邀请 URL 或公开地址、剪贴板。 | 以开始回调和最终布尔值区分 `ad.no_fill`、`ad.closed_early`、`rewarded`。壳处理隐私。 |
+| `newgrounds` | 组件网关的 App、Medal、CloudSave、ScoreBoard。兼容单结果和组件结果数组，好友榜传 `social:true`。 | 按实际已有成绩和提交回执返回 `stored/improved`，低分优先榜配置 `scoreOrder:'asc'`。公开读榜可匿名，好友榜需登录。 |
+| `steam` | preload 注入 `SteamBridge`。原生桥使用 steamworks-ffi-node 读取玩家、好友、排行、成就、Rich Presence、截图、Game Recording、所有权和云开关。 | 文件偏好与 Auto-Cloud 分开；`hub.autoCloud` 为账号和应用两个开关的交集，未知时为 `undefined`。Steam 初始化失败仍可通过系统桥打开公开链接。 |
+| `xiaohongshu` | `window.xhs.miniTool` 的异步缓存、窗口、临时文件、相册、share、postNote、振动和获批的云存储/排行/赞赏。 | 顶部至少 56 px，按真机安全区和胶囊再增加。旧版本/无授权显示实际状态，外部统计关闭，云写须有逐条 SUCCESS 回执。[小工具容器能力](https://miniapp-sandbox.xiaohongshu.com/minitool/doc) |
+| `reddit-devvit` | 客户端使用同源 `POST /api/rhi`、站内 `navigateTo`、`showForm`、Devvit Journeys。服务端使用安装实例的 Redis 和经服务端绑定的 Flair。 | 登录身份直接来自请求上下文。登录偏好按账号隔离，游客用内存；Redis WATCH/MULTI/EXEC 对账，榜单提供 UTC 总/月/周/日榜。图片下载和外部统计关闭。[Redis](https://developers.reddit.com/docs/capabilities/server/redis) · [Journeys 回执](https://developers.reddit.com/docs/capabilities/analytics/journeys-receipts) |
+| `capacitor-mobile` | 通过 `plugins` 注入 iOS Game Center 或 Android Play Games v2、照片库、Share、Preferences、Browser、Haptics、App、Audio 和 AdMob。iOS 可选 ICloudKV。 | 原生账号、排行、成就及保存冲突保持原样；相册检查插件回执。UMP 允许后初始化并加载广告，独立 ATT 按配置触发；支持 Android 返回键。[Capacitor App](https://capacitorjs.com/docs/apis/app) · [AdMob 授权](https://github.com/capacitor-community/admob/blob/main/docs/consent.md) |
+| `sim` | 显式创建的内存驱动，`setSession`、`setLocale`、`fault` 用于本地测试。 | 玩家存档、成就和记录可确定地复现。生产入口单独导入目标驱动。 |
 
-小游戏可注入 `namespace`、`resolveLogin`、`adUnits`、原生按钮样式和 `openDataView`。开放数据域由游戏提供子域画布及消息协议，宿主允许时才呈现真实视图。键值型宿主（Toy、Heybox、CrazyGames、Newgrounds）的存档信封会检查已读 revision，损坏的数据返回错误。其读后写受宿主存储 API 的并发语义限制；跨设备原子 CAS 依赖宿主支持。
+## 从 0.1 迁移
+
+照片按钮改调 `media.saveImage`，社交按钮调用 `share.shareImage`。小游戏从玩家点击直接发起，首次拒绝相册权限后可打开系统设置再次授权。胶囊的 `passiveShare` 回调在转发时读取最新的标题、图片及邀请码。Web 门户填正式发行 `publicUrl`，未提供可用 URL 时复制返回失败。
+
+`uiHints.privacy` 分三档。`platform` 使用宿主授权或壳界面。`required` 时提供 `HubOptions.compliance.privacy`，已有原生合规接口时以原生为先。`none` 可直接进入游戏。CrazyGames 和 Newgrounds 配置外部统计后，授权成功才启用统计传输。玩家拒绝后仍可使用原生存档。
+
+KV 云档识别 `{revision,updatedAt,value}`、`{rev,updatedAt,data}`、`{rev,at,v}` 和 `{rev,at,data}`。读取保留历史 revision，下次带正确预期版本写入时升级格式。向 Toy、Heybox、CrazyGames、Newgrounds 提供 `decodeLegacyEnvelope(json,nativeSlot)` 可解码游戏自己的格式。损坏的档返回 `input.invalid` 并保留原文。读后写 KV 的跨设备并发取决于宿主，Devvit 使用 Redis 条件事务，Lumio 保留原生冲突快照。
+
+```ts
+const saved = await hub.media.saveImage({ path: tempPath });
+if (!saved.ok) showError(saved.code);
+else if (saved.value === 'saved') showAlbumConfirmation();
+else if (saved.value === 'requested') showDownloadRequested();
+
+const view = await hub.leaderboard.openView({
+  board: 'best', kind: 'top', scope: 'friends', limit: 8,
+});
+if (view.ok && view.value.mode === 'canvas') {
+  const panel = view.value;
+  panel.draw(canvas2d, { x: 0, y: 0, w: 320, h: 440 });
+  nextPageButton.onclick = () => panel.page(1);
+  closeButton.onclick = () => panel.close();
+}
+```
+
+小游戏使用 `getOpenDataContext().canvas`。默认子域消息为 `{t:'show',view,kind,labels,w,h,now}`、`{t:'resize',w,h}`、`{t:'page',delta}` 和 `{t:'hide'}`。`openDataLabels` 提供游戏翻译，`openDataScores(board,score,extra)` 可保留已上线的托管 key、周期戳和字符串格式。已有子域也可用 `openDataView(context,view)` 返回自己的画布句柄。旧回调的 `ok(undefined)` 继续表示游戏自行展示。多个激励场景通过 `rewardedPlacements` 映射广告位。实例在连接释放时销毁。
+
+## 受限宿主接线
+
+**小红书**。使用 `createXiaohongshuDriver()`，读取 `miniToolEnv.buildVersion`。9.46 起使用异步 JSON 字符串缓存，9.49 起更新宿主窗口，9.51 起探测内测云存储和榜单。每个槽映射独立 collection，检测重复行和逐条写回执。1005/1006 收起相应入口。9.53 起可分享，9.53.3 起通过 `appreciationEnabled` 声明获批赞赏能力。Data URI 可写成临时文件，再存相册或发笔记。[小工具容器接口](https://miniapp-sandbox.xiaohongshu.com/minitool/doc)
+
+**Reddit**。客户端导入 `createRedditDevvitDriver`，注入站内 navigateTo、已绑定具体表单的 showForm 和 Journeys telemetry。服务端从同一子路径导入 `handleDevvitRequest`，挂载同源 POST 路由。每次请求从 Reddit 读取登录身份。Redis 的 5 GB 为每个已发布安装实例共享容量，未发布实例为 100 MB。服务端管理 Flair 模板与曾解锁的集合，`getUserFlairTemplateId` 可将宿主现有 Flair 映射进列表。[Devvit Redis](https://developers.reddit.com/docs/capabilities/server/redis) · [用户 Flair](https://developers.reddit.com/docs/guides/faq)
+
+```ts
+// Devvit 服务端 Hono 路由。客户端只提供操作名和参数。
+import { context, reddit, redis } from '@devvit/web/server';
+import { handleDevvitRequest } from '@lumiogames/rhi/drivers/reddit-devvit';
+
+app.post('/api/rhi', async c => {
+  const user = await reddit.getCurrentUsername();
+  const id = context.userId ?? null;
+  const result = await handleDevvitRequest(await c.req.json(), {
+    redis,
+    identity: { signedIn: !!id, playerId: id, profile: user ? { nickname: user, avatarUrl: null } : null },
+    flairTemplates: { firstWin: FIRST_WIN_TEMPLATE_ID },
+    setUserFlair: user ? flairTemplateId =>
+      reddit.setUserFlair({ subredditName: context.subredditName, username: user, flairTemplateId }) : undefined,
+  });
+  return c.json(result);
+});
+```
+
+**Capacitor**。使用 `createCapacitorMobileDriver({platform,plugins,adUnits})`。Preferences、Share、Browser、Haptics、App 和 Device 插件提供对应服务。转屏可注入官方 `ScreenOrientation` 插件，沉浸状态可由壳的 `Fullscreen` 插件提供，真实旋转事件更新布局。[原生方向插件](https://capacitorjs.com/docs/v8/apis/screen-orientation)
+
+移动壳按 `MobilePlugins` 与 `MobileGameServices` 接口提供照片库、游戏服务、iCloud 和音频插件。iOS 映射至 PHPhotoLibrary、GameKit、iCloud KV、SFSafariViewController；Android 映射至 MediaStore、Play Games v2、Saved Games、Chrome Custom Tabs。云档桥返回 `{revision}` 或 `{conflict}`，相册插件返回 `{outcome}`。UMP 允许后初始化并加载广告。自行展示 iOS ATT 时传 `requestTracking:true`；由 UMP 展示 IDFA 提示时使用默认配置。发行壳负责广告位、签名和 entitlement。[应用事件](https://capacitorjs.com/docs/apis/app) · [AdMob 授权顺序](https://github.com/capacitor-community/admob/blob/main/docs/consent.md)
+
+**Steam**。主进程或 preload 加载 steamworks-ffi-node，再向渲染进程注入 `SteamBridge`。榜单桥将真实 handle 映射到 global/around/friends 查询，周期由对应榜名或重置策略实现。壳将头像数据转换为可显示的 URL，将保存图片和打点分别映射至 Steam Screenshots 和 Timeline。`readPreference/writePreference/removePreference` 使用游戏专属的文件路径；Auto-Cloud 的同步文件在 Steam 后台配置。[Steamworks 接口](https://partner.steamgames.com/doc/api) · [FFI 绑定](https://github.com/ArtyProf/steamworks-ffi-node)
+
+**组合与地区统计**。允许 Web 扩展的目标可用 `composeDrivers(primary,createWebDriver(options))`。主驱动掌管账号、语言、显式拒绝和宿主 UI 规则，已执行的操作失败后直接返回。主驱动连接失败会向上传递。Lumio、Heybox、小红书、Devvit 和 YouTube Web 配置各自保留宿主边界。
+
+```ts
+import { createRegionalAnalytics } from '@lumiogames/rhi';
+
+const analytics = createRegionalAnalytics({
+  endpoints: { cn: 'https://data.lumiogames.cn/api/send', global: 'https://data.lumio.games/api/send' },
+  headers: { 'Content-Type': 'application/json' },
+  encode: buildUmamiPayload,
+  async send({ url, headers, data }) {
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(data) });
+    const body = res.ok ? await res.json() : null;
+    return { status: res.status, cache: body?.cache };
+  },
+});
+// createRhiHub(driver, { region: 'cn', analytics, compliance: { privacy: askForConsent } })
+```
+
+小游戏也可配置 `analyticsEndpoint`、`analyticsHeaders`、`encodeAnalytics`，使用宿主 request。Heybox 仅在显式 server 模式访问 network。小红书关闭外部传输，Devvit 使用 Journeys 接受回执判断送达。
 
 ## Lumio 声明示例
 
@@ -142,7 +242,7 @@ Lumio 第三方驱动使用开放接口，好友、私信、创建房间及广�
 
 ## 自定义驱动与中间件
 
-实现 `Driver` 的 `id`、`uiHints`、`connect(context)`。连接返回实际支持的 `handlers`；可选的 `describe(feature)` 表达动态授权和登录状态。通过 `context.setSession`、`setLocale` 和 `disconnected` 传递宿主变化，`onCleanup` 释放资源。`HubOptions.middleware` 按数组顺序围绕平台调用执行，可以计时、返回失败或将 `next()` 的真实结果传回上层。
+实现 `Driver` 的 `id`、`uiHints`、`connect(context)`。连接返回实际支持的 `handlers`；可选的 `describe(feature,query?)` 表达动态授权和登录状态。通过 `context.setSession`、`setLocale` 和 `disconnected` 传递宿主变化，`onCleanup` 释放资源。`HubOptions.middleware` 按数组顺序围绕平台调用执行，可以计时、返回失败或将 `next()` 的真实结果传回上层。
 
 ```ts
 import type { Middleware } from '@lumiogames/rhi';

@@ -55,15 +55,18 @@ const codes = {
 /** Preserve transport diagnostics while providing stable codes for the game's translations. */
 export function mapError(error, overrides) {
     const obj = error && typeof error === 'object' ? error : {};
-    const detail = String(obj.reason ?? obj.errMsg ?? obj.message ?? error);
+    if (obj.ok === false && failureCodes.some((code) => code === obj.code))
+        return error;
+    const detail = String(obj.detail ?? obj.reason ?? obj.errMsg ?? obj.message ?? error);
     const domName = obj.name === 'AbortError' || obj.name === 'NotAllowedError' ? obj.name : undefined;
     const nativeCode = String(domName ??
         obj.code ??
         obj.errCode ??
         obj.errno ??
+        obj.errNo ??
         obj.status ??
         obj.type ??
-        (lookup(codes, detail) ? detail : (obj.name ?? detail)));
+        (lookup(codes, detail) || failureCodes.some((code) => code === detail) ? detail : (obj.name ?? detail)));
     const budgetCode = nativeCode === 'platform.budget' && typeof obj.reason === 'string' && obj.reason !== 'timeout'
         ? obj.reason === 'pending'
             ? 'rate.limited'

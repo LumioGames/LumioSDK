@@ -1,4 +1,13 @@
-import { embeddedHints, type Driver, type Handlers } from '../contract.js';
+import {
+  embeddedHints,
+  type DecodeLegacyEnvelope,
+  type Driver,
+  type Handlers,
+  type ShareOptions,
+} from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { clipboard, copyLink, inviteFrom } from '../internal/share.js';
 import { gameplay } from '../internal/gameplay.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, mapError, ok, type Result } from '../result.js';
@@ -17,6 +26,8 @@ export interface CrazyGamesSdk {
   game: {
     gameplayStart(): void;
     gameplayStop(): void;
+    loadingStart?(): void;
+    loadingStop?(): void;
     settings?: Settings;
     addSettingsChangeListener?(fn: (s: Settings) => void): void;
     removeSettingsChangeListener?(fn: (s: Settings) => void): void;
@@ -25,22 +36,31 @@ export interface CrazyGamesSdk {
   };
   user?: {
     isUserAccountAvailable: boolean;
+    systemInfo?: { locale?: string };
     getUser(): Promise<User | null>;
     showAuthPrompt(): Promise<User | null>;
     addAuthListener?(fn: (u: User | null) => void): void;
     removeAuthListener?(fn: (u: User | null) => void): void;
   };
-  ad?: { requestAd(kind: 'midgame' | 'rewarded', cb: { adFinished(): void; adError(e: unknown): void }): void };
+  ad?: {
+    requestAd(
+      kind: 'midgame' | 'rewarded',
+      cb: { adStarted(): void; adFinished(): void; adError(e: unknown): void },
+    ): void;
+  };
   banner?: { requestResponsiveBanner(id: string): Promise<unknown>; clearBanner(id: string): void };
   data?: { getItem(k: string): string | null; setItem(k: string, v: string): void };
 }
-export interface CrazyGamesOptions {
+export interface CrazyGamesOptions extends ShareOptions {
+  window?: Window;
+  decodeLegacyEnvelope?: DecodeLegacyEnvelope;
   sdk?: CrazyGamesSdk;
   copy?: (text: string) => Promise<void>;
 }
 export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver {
   return {
     id: 'crazygames',
+    privacyForExternalAnalytics: true,
     uiHints: embeddedHints,
     async connect(ctx) {
       const sdk: CrazyGamesSdk | undefined = options.sdk ?? Reflect.get(globalThis, 'CrazyGames')?.SDK;
@@ -48,6 +68,8 @@ export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver 
       await sdk.init();
       if (sdk.environment === 'disabled') throw new Error('platform.not_wired');
       const { user, game, ad, data, banner } = sdk;
+      let loadingStopped = false;
+      game.loadingStart?.();
       let current: User | null = null;
       const apply = (u: User | null) => {
         current = u;
@@ -58,10 +80,26 @@ export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver 
         });
       };
       const handlers: Handlers = data
-        ? storageHandlers(ctx, { get: (k) => data.getItem(k), set: (k, v) => data.setItem(k, v) })
+        ? storageHandlers(
+            ctx,
+            { get: (k) => data.getItem(k), set: (k, v) => data.setItem(k, v) },
+            undefined,
+            undefined,
+            options.decodeLegacyEnvelope,
+          )
         : {};
+      const win = options.window ?? globalThis.window;
+      Object.assign(
+        handlers,
+        browserRuntime(ctx, { window: win, locale: () => user?.systemInfo?.locale, fullscreen: false }),
+        browserStorage(win),
+      );
       if (user?.isUserAccountAvailable) {
-        apply(await user.getUser());
+        try {
+          apply(await user.getUser());
+        } catch {
+          apply(null);
+        }
         user.addAuthListener?.(apply);
         ctx.onCleanup(() => user.removeAuthListener?.(apply));
         handlers.profile = async () => {
@@ -83,22 +121,35 @@ export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver 
         () => game.gameplayStart(),
         () => game.gameplayStop(),
       );
-      const copy = options.copy ?? globalThis.navigator?.clipboard?.writeText?.bind(globalThis.navigator.clipboard);
-      if (game.inviteLink && copy)
-        handlers['share.link'] = async (p) => {
-          const url = game.inviteLink!(p.inviteCode ? { inv: p.inviteCode } : {});
+      handlers['loading.ready'] = () => {
+        if (!loadingStopped) {
+          loadingStopped = true;
+          game.loadingStop?.();
+        }
+        return ok(undefined);
+      };
+      const copy = options.copy ?? clipboard(win?.navigator, win?.document);
+      if (copy && options.publicUrl) handlers['share.copyLink'] = handlers['share.link'] = copyLink(options, copy);
+      if (!options.publicUrl && game.inviteLink && copy)
+        handlers['share.copyLink'] = handlers['share.link'] = async (p) => {
+          const url = game.inviteLink!(p.inviteCode ? { [options.inviteParam ?? 'inv']: p.inviteCode } : {});
           if (!url) return fail('platform.error', 'Empty invitation URL');
           await copy([p.text, url].filter(Boolean).join(' '));
           return ok('copied');
         };
-      if (game.getInviteParam) handlers['share.invite'] = () => ok(game.getInviteParam!('inv'));
+      if (game.getInviteParam)
+        handlers['share.invite'] = () => ok(inviteFrom((k) => game.getInviteParam!(k), options.inviteParam));
       if (ad) {
         let busy = false;
         function request<T>(kind: 'midgame' | 'rewarded', receipt: T): Promise<Result<T>> {
           if (busy) return Promise.resolve(fail('ad.not_ready'));
           busy = true;
           return new Promise<Result<T>>((resolve) => {
+            let settled = false;
             const done = (r: Result<T>) => {
+              if (settled) return;
+              settled = true;
+              ctx.setMuted(false, 'ad');
               ctx.signal.removeEventListener('abort', abort);
               resolve(r);
             };
@@ -106,6 +157,9 @@ export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver 
             ctx.signal.addEventListener('abort', abort, { once: true });
             try {
               ad!.requestAd(kind, {
+                adStarted: () => {
+                  if (!settled) ctx.setMuted(true, 'ad');
+                },
                 adFinished: () => done(ok(receipt)),
                 adError: (e) =>
                   done(mapError(e, { unfilled: 'ad.no_fill', adblock: 'ad.no_fill', adCooldown: 'rate.limited' })),
@@ -139,6 +193,7 @@ export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver 
       }
       return {
         handlers,
+        storageKind: browserStorageKind(win),
         describe: (f) => (f === 'profile' && handlers.profile && !current ? { state: 'need_consent' } : undefined),
       };
     },

@@ -87,7 +87,8 @@ test('web file sharing waits for canShare and actual completion, verified export
   );
   assert.deepEqual(await web.share.shareImage({ file: new File(['x'], 'card.png') }), ok('shared'));
   assert.equal(calls[0].files[0].name, 'card.png');
-  assert.equal((await web.share.shareImage({ path: 'x' })).code, 'user.cancel');
+  assert.equal((await web.share.shareImage({ path: 'x' })).code, 'platform.not_wired');
+  assert.deepEqual(await web.media.saveImage({ path: 'x' }), ok('cancelled'));
 });
 test('WeChat uses the native tap for profile, gesture-stack share, privacy service and open-data view', async (t) => {
   const calls = [];
@@ -139,9 +140,11 @@ test('WeChat uses the native tap for profile, gesture-stack share, privacy servi
   assert((await hub.leaderboard.submit('rank', 9)).ok);
 });
 test('Douyin shows native rankings, shares actual recording paths and tracks hot sidebar launches', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   let show, off, stopEvent, sent, rank;
   const ns = {
     ...mg,
+    getPrivacySetting: ({ success }) => success({ needAuthorization: false }),
     onShow(fn) {
       show = fn;
     },
@@ -179,6 +182,7 @@ test('Douyin shows native rankings, shares actual recording paths and tracks hot
   assert((await hub.share.shareImage({ path: 'image' })).ok);
   assert.deepEqual(sent.extra.picturePath, ['image']);
   assert((await hub.recordVideo.start()).ok);
+  t.mock.timers.tick(3100);
   const clip = (await hub.recordVideo.stop()).value;
   assert.equal(clip.id, 'tmp/video');
   assert.deepEqual(await hub.recordVideo.share(clip), ok('opened'));
@@ -262,7 +266,9 @@ test('Bilibili mini waits for success callbacks and grants a reward only on comp
   result = hub.ads.rewarded();
   close({ isEnded: true });
   assert.deepEqual(await result, ok('rewarded'));
-  assert.equal(destroyed, 2);
+  assert.equal(destroyed, 0);
+  hub.dispose();
+  assert.equal(destroyed, 1);
   assert(!hub.canUse('ads.interstitial'));
 });
 test('wechat pending native ad is settled and detached by disposal', async (t) => {
@@ -298,9 +304,10 @@ test('Bilibili toy checks actual abilities and album receipt, preserves real sto
     getRankList: async () => [{ rank: 2, score: 8, nickname: 'Player' }],
     submitScore: async () => ({ score: 8 }),
   };
-  const hub = await start(t, createBilibiliToyDriver({ sdk }));
+  const hub = await start(t, createBilibiliToyDriver({ sdk, retryDelayMs: 1 }));
   assert(hub.session.signedIn);
-  assert.deepEqual(await hub.share.shareImage({ dataUrl: 'data:image/png;base64,AA==' }), ok('saved'));
+  assert(!hub.canUse('share.image'));
+  assert.deepEqual(await hub.media.saveImage({ dataUrl: 'data:image/png;base64,AA==' }), ok('saved'));
   assert.deepEqual(await hub.cloudSave.read('slot'), ok(null));
   assert.deepEqual(await hub.cloudSave.write('slot', false, null), ok({ revision: 1 }));
   assert.equal((await hub.cloudSave.write('slot', 3, null)).value.conflict.value, false);
@@ -312,7 +319,7 @@ test('Bilibili toy checks actual abilities and album receipt, preserves real sto
   sdk.submitScore = async () => {
     throw { code: 307044 };
   };
-  assert.equal((await hub.leaderboard.submit('1', 2)).code, 'rate.limited');
+  assert.equal((await hub.leaderboard.submit('1', 9)).code, 'rate.limited');
 });
 test('Heybox consent, storage byte budget, scoreboard cursor, auth errors and screenshot semantics', async (t) => {
   let granted = false;
@@ -327,7 +334,7 @@ test('Heybox consent, storage byte budget, scoreboard cursor, auth errors and sc
     },
     auth: {
       login: async () => {
-        granted = true;
+        assert.fail('local mode must not call server login');
       },
     },
     share: { showShareMenu: async () => {}, screenshot: async () => {}, getExtra: () => ({ invite: 'abc' }) },
@@ -347,6 +354,7 @@ test('Heybox consent, storage byte budget, scoreboard cursor, auth errors and sc
   };
   const hub = await start(t, createHeyboxDriver(sdk));
   assert.equal(hub.availability('profile'), 'need_consent');
+  granted = true;
   assert.deepEqual(await hub.profile.requestProfile(), ok({ nickname: 'HB', avatarUrl: 'img' }));
   assert.equal((await hub.cloudSave.write('s', '中'.repeat(6000), null)).code, 'save.too_large');
   assert.equal(rows.size, 0);
@@ -472,7 +480,7 @@ test('Poki reports loading and gameplay, waits for rewardedBreak boolean, and ha
     getURLParam: () => null,
   };
   const hub = await start(t, createPokiDriver({ sdk, copy: async (s) => calls.push(s) }));
-  assert.equal((await hub.ads.rewarded()).code, 'ad.no_fill');
+  assert.equal((await hub.ads.rewarded()).code, 'ad.closed_early');
   assert(!hub.muted);
   reward = true;
   assert.deepEqual(await hub.ads.rewarded(), ok('rewarded'));

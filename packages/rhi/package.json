@@ -1,6 +1,6 @@
 {
   "name": "@lumiogames/rhi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Capability-based cross-platform game services and isolated platform drivers",
   "type": "module",
   "sideEffects": false,
@@ -61,6 +61,18 @@
     "./drivers/sim": {
       "types": "./dist/drivers/sim.d.ts",
       "import": "./dist/drivers/sim.js"
+    },
+    "./drivers/xiaohongshu": {
+      "types": "./dist/drivers/xiaohongshu.d.ts",
+      "import": "./dist/drivers/xiaohongshu.js"
+    },
+    "./drivers/reddit-devvit": {
+      "types": "./dist/drivers/reddit-devvit.d.ts",
+      "import": "./dist/drivers/reddit-devvit.js"
+    },
+    "./drivers/capacitor-mobile": {
+      "types": "./dist/drivers/capacitor-mobile.d.ts",
+      "import": "./dist/drivers/capacitor-mobile.js"
     },
     "./minigame": {
       "types": "./dist/minigame/index.d.ts",

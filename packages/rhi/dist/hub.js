@@ -1,3 +1,5 @@
+import { RuntimeState } from './internal/runtime-state.js';
+import { EventList } from './internal/events.js';
 import { AccountAchievements } from './internal/achievements.js';
 import { Lifetime } from './internal/lifetime.js';
 import { openCommunity } from './internal/community.js';
@@ -12,25 +14,6 @@ const stateCode = {
     guest_restricted: 'user.guest',
 };
 const offline = Object.freeze({ connected: false, signedIn: false, playerId: null, profile: null });
-class EventList {
-    listeners = new Set();
-    add(listener) {
-        this.listeners.add(listener);
-        return () => {
-            this.listeners.delete(listener);
-        };
-    }
-    emit(...args) {
-        for (const fn of [...this.listeners]) {
-            try {
-                fn(...args);
-            }
-            catch (error) {
-                globalThis.reportError?.(error);
-            }
-        }
-    }
-}
 export class RhiHub {
     driver;
     options;
@@ -41,11 +24,13 @@ export class RhiHub {
     #closed = false;
     #session = offline;
     #locale;
+    #defaultLanguage;
     #epoch = 0;
     #queue = new SerialQueue();
     #achievements = this.#accountAchievements();
     #pending = new Map();
     #eligible = false;
+    #analyticsConsent = false;
     #reconciled = Promise.resolve(ok([]));
     #changes = new EventList();
     #sessions = new EventList();
@@ -53,19 +38,29 @@ export class RhiHub {
     #disposals = new EventList();
     #messages = new EventList();
     #stopChat;
-    #muted = false;
-    #muteChanges = new EventList();
+    #runtime = new RuntimeState();
     constructor(driver, options = {}) {
         this.driver = driver;
         this.options = options;
-        this.uiHints = Object.freeze({ ...driver.uiHints });
-        this.#locale = this.#defaultLocale();
-    }
-    #defaultLocale() {
-        return this.options.fallbackLocale || globalThis.navigator?.language || 'en';
+        const privacy = driver.uiHints.shellHandlesPrivacy || driver.uiHints.privacy === 'platform'
+            ? 'platform'
+            : (options.privacy ??
+                (driver.privacyForExternalAnalytics && options.analytics
+                    ? 'required'
+                    : (driver.uiHints.privacy ?? 'none')));
+        this.uiHints = Object.freeze({ ...driver.uiHints, privacy });
+        this.#defaultLanguage = (options.fallbackLocale ||
+            (options.region === 'cn'
+                ? 'zh-CN'
+                : options.region
+                    ? 'en'
+                    : globalThis.document?.documentElement?.lang || globalThis.navigator?.language || 'en')).replace(/_/g, '-');
+        this.#locale = this.#defaultLanguage;
     }
     #setLocale = (value) => {
-        const next = value || this.#defaultLocale();
+        const next = (value?.trim() || this.#defaultLanguage).replace(/_/g, '-');
+        if (globalThis.document?.documentElement)
+            globalThis.document.documentElement.lang = next;
         if (next !== this.#locale) {
             this.#locale = next;
             this.#locales.emit(next);
@@ -176,6 +171,37 @@ export class RhiHub {
         const { signal } = controller;
         const context = {
             signal,
+            region: this.options.region,
+            setViewport: (metrics, orientation) => {
+                if (!signal.aborted)
+                    this.#runtime.setViewport(metrics, orientation);
+            },
+            setOrientation: (orientation) => {
+                if (!signal.aborted)
+                    this.#runtime.setViewport(this.#runtime.metrics, orientation);
+            },
+            setFullscreen: (active) => {
+                if (!signal.aborted)
+                    this.#runtime.setFullscreen(active);
+            },
+            setVisibility: (visible, source) => {
+                if (!signal.aborted)
+                    this.#runtime.setVisibility(visible, source);
+            },
+            setFocus: (focused, source) => {
+                if (!signal.aborted)
+                    this.#runtime.setFocus(focused, source);
+            },
+            audioInterruption: (phase) => {
+                if (!signal.aborted)
+                    this.#runtime.audioInterruption(phase);
+            },
+            back: () => {
+                if (signal.aborted || !this.#runtime.backs.listeners.size)
+                    return false;
+                this.#runtime.backs.emit();
+                return true;
+            },
             nativeSignal: controller.native?.signal,
             captureSession: () => {
                 const epoch = this.#epoch;
@@ -189,11 +215,9 @@ export class RhiHub {
                 if (!signal.aborted)
                     this.#setLocale(locale);
             },
-            setMuted: (muted) => {
-                if (!signal.aborted && this.#muted !== muted) {
-                    this.#muted = muted;
-                    this.#muteChanges.emit(muted);
-                }
+            setMuted: (muted, source) => {
+                if (!signal.aborted)
+                    this.#runtime.setMuted(muted, source);
             },
             changed: () => {
                 if (!signal.aborted) {
@@ -244,21 +268,22 @@ export class RhiHub {
         this.#controller = undefined;
         this.#starting = undefined;
         this.#live = undefined;
+        this.#analyticsConsent = false;
         this.#releaseChat();
         controller?.abort();
         this.#resetAccount();
         this.#eligible = false;
         this.#session = offline;
         this.#setLocale(null);
-        if (this.#muted) {
-            this.#muted = false;
-            this.#muteChanges.emit(false);
-        }
+        this.#runtime.reset();
         this.#sessions.emit(offline);
         this.#changes.emit();
         this.#disposals.emit();
     }
-    describe(feature) {
+    describe(feature, query) {
+        return this.#describe(feature, query && { ...query, board: this.#nativeId('leaderboards', query.board) });
+    }
+    #describe(feature, query) {
         if (this.options.disabled?.includes(feature))
             return { state: 'off' };
         const live = this.#live;
@@ -266,19 +291,27 @@ export class RhiHub {
             return this.#closed
                 ? { state: 'not_wired', reason: 'Disconnected', code: 'session.disposed' }
                 : { state: 'pending' };
-        if ((feature === 'compliance.privacy' && this.uiHints.shellHandlesPrivacy) ||
-            ((feature === 'compliance.ageTip' || feature === 'compliance.healthTip') && this.uiHints.shellShowsHealthSplash))
+        if ((feature === 'compliance.privacy' &&
+            (!this.uiHints.privacy ||
+                this.uiHints.privacy === 'none' ||
+                (this.uiHints.privacy === 'platform' && !live.handlers['compliance.privacy']))) ||
+            ((feature === 'compliance.ageTip' || feature === 'compliance.healthTip') &&
+                this.uiHints.shellShowsHealthSplash))
             return { state: 'off', reason: 'Provided by the platform shell' };
         if (this.#presenter(feature))
             return { state: 'available' };
         if (feature === 'community.link' &&
+            !this.driver.nativeCommunityOnly &&
             Object.keys(this.options.community ?? {}).some((k) => k !== 'openUrl' || this.uiHints.allowsPopups))
             return { state: 'available' };
-        if (this.options.analytics && feature === 'analytics.track')
+        if (this.#analytics && feature === 'analytics.track') {
+            if (this.uiHints.privacy === 'required' && !this.#analyticsConsent)
+                return { state: 'need_consent', code: 'user.denied_privacy' };
             return { state: 'available' };
-        if (this.options.analytics && feature === 'analytics.flush')
+        }
+        if (this.#analytics && feature === 'analytics.flush')
             return { state: 'not_wired', reason: 'Managed by the configured analytics transport' };
-        const detail = live.describe?.(feature);
+        const detail = live.describe?.(feature, query);
         if (detail)
             return detail;
         if (feature === 'session' || feature === 'locale')
@@ -306,36 +339,75 @@ export class RhiHub {
     #blocked(cap) {
         return fail(cap.code ?? stateCode[cap.state], cap.reason);
     }
+    get #analytics() {
+        return this.driver.externalAnalytics === false ? undefined : this.options.analytics;
+    }
     #presenter(feature) {
+        if (feature === 'compliance.privacy' && (this.uiHints.privacy !== 'required' || this.#live?.handlers[feature]))
+            return;
         if (feature.startsWith('compliance.'))
             return this.options.compliance?.[feature.slice('compliance.'.length)];
     }
-    async #invoke(feature, ...args) {
+    #invoke(feature, ...args) {
+        return this.#dispatch(feature, args, false);
+    }
+    #queued(feature, ...args) {
+        return this.#dispatch(feature, args, true);
+    }
+    async #dispatch(feature, args, queued) {
         const live = this.#live;
-        const epoch = this.#epoch;
+        let epoch = this.#epoch;
+        const accountBound = !['profile', 'compliance.privacy', 'media.saveImage', 'orientation.request', 'fullscreen.toggle'].includes(feature) &&
+            !(feature.startsWith('storage.') && live?.storageKind !== 'account') &&
+            !feature.startsWith('share.') &&
+            !feature.startsWith('ads.');
         const invoke = async () => {
-            if (epoch !== this.#epoch || live !== this.#live)
+            if ((accountBound && epoch !== this.#epoch) || live !== this.#live)
                 return fail('session.changed');
-            const cap = this.describe(feature);
+            const query = feature === 'leaderboard.query' || feature === 'leaderboard.openView'
+                ? args[0]
+                : undefined;
+            const cap = this.#describe(feature, query);
             if (!live || !(cap.state === 'available' || (feature === 'profile' && cap.state === 'need_consent')))
                 return this.#blocked(cap);
+            const gate = live.prepare?.(feature);
+            if (gate) {
+                const ready = await gate;
+                if (live !== this.#live)
+                    return fail('session.changed');
+                if (!ready.ok)
+                    return ready;
+                epoch = this.#epoch;
+            }
             let handler = live.handlers[feature];
             const presenter = this.#presenter(feature);
             if (presenter)
                 handler = presenter;
-            if (feature === 'analytics.track' && this.options.analytics)
-                handler = this.options.analytics;
-            if (feature === 'community.link' && (live.community || this.options.community)) {
-                const actions = { ...live.community, ...this.options.community };
+            if (feature === 'analytics.track' && this.#analytics)
+                handler = ((event) => this.#analytics(event, this.options.region));
+            if (feature === 'community.link' &&
+                (live.community || (!this.driver.nativeCommunityOnly && this.options.community))) {
+                const actions = { ...live.community, ...(!this.driver.nativeCommunityOnly && this.options.community) };
                 if (!this.uiHints.allowsPopups)
                     delete actions.openUrl;
                 handler = ((link) => openCommunity(actions, link));
             }
             if (!handler)
                 return fail('platform.not_wired', feature);
-            const result = await handler(...args);
-            if (live !== this.#live || (feature !== 'profile' && epoch !== this.#epoch))
+            const call = handler;
+            const result = queued
+                ? await this.#queue.run(async () => {
+                    if (epoch !== this.#epoch || live !== this.#live)
+                        return fail('session.changed');
+                    return call(...args);
+                })
+                : await call(...args);
+            if (live !== this.#live || (accountBound && epoch !== this.#epoch))
                 return fail('session.changed');
+            if (feature === 'compliance.privacy') {
+                this.#analyticsConsent = result.ok;
+                this.#changes.emit();
+            }
             return result;
         };
         let next = invoke;
@@ -350,10 +422,6 @@ export class RhiHub {
         catch (error) {
             return mapError(error);
         }
-    }
-    #queued(feature, ...args) {
-        const epoch = this.#epoch;
-        return this.#queue.run(async () => epoch === this.#epoch ? this.#invoke(feature, ...args) : fail('session.changed'));
     }
     #releaseChat() {
         const stop = this.#stopChat;
@@ -380,11 +448,107 @@ export class RhiHub {
         return this.#session;
     }
     get muted() {
-        return this.#muted;
+        return this.#runtime.muted;
     }
-    onMuteChange = (fn) => this.#muteChanges.add(fn);
+    onMuteChange = (fn) => this.#runtime.muteChanges.add(fn);
     get locale() {
         return this.#locale;
+    }
+    get viewport() {
+        const state = this.#runtime;
+        return {
+            get metrics() {
+                return state.metrics;
+            },
+        };
+    }
+    onViewportChange = (fn) => this.#runtime.viewportChanges.add(fn);
+    onOrientationChange = (fn) => this.#runtime.orientationChanges.add(fn);
+    get orientation() {
+        const state = this.#runtime;
+        return {
+            get current() {
+                return state.orientation;
+            },
+            onChange: this.onOrientationChange,
+            request: (value) => this.#invoke('orientation.request', value),
+        };
+    }
+    get fullscreen() {
+        const hub = this;
+        return {
+            get isSupported() {
+                return hub.canUse('fullscreen.toggle');
+            },
+            get isActive() {
+                return hub.#runtime.fullscreen;
+            },
+            toggle: (active = !this.#runtime.fullscreen) => this.#invoke('fullscreen.toggle', active),
+            onChange: (fn) => this.#runtime.fullscreenChanges.add(fn),
+        };
+    }
+    onVisibilityChange = (fn) => this.#runtime.visibilityChanges.add(fn);
+    onPause = (fn) => this.#runtime.pauses.add(fn);
+    onResume = (fn) => this.#runtime.resumes.add(fn);
+    onBlur = (fn) => this.#runtime.blurs.add(fn);
+    onAudioInterruption = (fn) => this.#runtime.interruptions.add(fn);
+    get lifecycle() {
+        const state = this.#runtime;
+        return {
+            get visible() {
+                return state.visible;
+            },
+            onVisibilityChange: this.onVisibilityChange,
+            onPause: this.onPause,
+            onResume: this.onResume,
+            onBlur: this.onBlur,
+            onAudioInterruption: this.onAudioInterruption,
+            onBack: (fn) => this.#runtime.backs.add(fn),
+        };
+    }
+    #key(key) {
+        return (this.options.storagePrefix ?? '') + key;
+    }
+    get storage() {
+        const hub = this;
+        return {
+            get kind() {
+                return hub.#live?.storageKind ?? 'unavailable';
+            },
+            get: (key) => this.#invoke('storage.get', this.#key(key)),
+            set: (key, value) => this.#invoke('storage.set', this.#key(key), value),
+            remove: (key) => this.#invoke('storage.remove', this.#key(key)),
+        };
+    }
+    preferences = {
+        get: async (key) => {
+            const r = await this.storage.get(key);
+            if (!r.ok || r.value == null)
+                return r;
+            try {
+                return ok(JSON.parse(r.value));
+            }
+            catch {
+                return fail('input.invalid', 'Malformed preference JSON');
+            }
+        },
+        set: (key, value) => {
+            const data = snapshot(value);
+            return data.ok ? this.storage.set(key, JSON.stringify(data.value)) : Promise.resolve(data);
+        },
+        remove: (key) => this.storage.remove(key),
+    };
+    media = {
+        saveImage: async (image) => {
+            const r = await this.#invoke('media.saveImage', image);
+            return !r.ok && r.code === 'user.cancel' ? ok('cancelled') : r;
+        },
+    };
+    haptics = {
+        impact: (style = 'medium') => this.#invoke('haptics.impact', style),
+    };
+    get autoCloud() {
+        return this.#live?.autoCloud;
     }
     profile = {
         requestProfile: () => this.#invoke('profile'),
@@ -394,7 +558,8 @@ export class RhiHub {
     cloudSave = {
         read: (slot) => this.#queued('cloudSave.read', this.#nativeId('slots', slot)),
         write: (slot, value, expectedRevision) => {
-            if (!slot || (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)))
+            if (!slot ||
+                (expectedRevision !== null && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)))
                 return Promise.resolve(fail('input.invalid', 'Invalid slot or revision'));
             const data = snapshot(value, this.options.maxSaveBytes?.[slot]);
             return data.ok
@@ -413,8 +578,8 @@ export class RhiHub {
         whenReconciled: () => this.#reconciled,
     };
     leaderboard = {
-        submit: (board, score) => Number.isFinite(score)
-            ? this.#queued('leaderboard.submit', this.#nativeId('leaderboards', board), score)
+        submit: (board, score, extra) => Number.isFinite(score)
+            ? this.#queued('leaderboard.submit', this.#nativeId('leaderboards', board), score, extra)
             : Promise.resolve(fail('input.invalid')),
         query: (q) => Number.isSafeInteger(q.limit) && q.limit > 0
             ? this.#invoke('leaderboard.query', { ...q, board: this.#nativeId('leaderboards', q.board) })
@@ -435,11 +600,15 @@ export class RhiHub {
         },
     };
     share = {
+        copyLink: (p = {}) => this.#invoke('share.copyLink', p),
+        post: (p) => this.#invoke('share.post', p),
         shareLink: (p = {}) => this.#invoke('share.link', p),
         shareImage: (p) => this.#invoke('share.image', p),
         readLaunchInviteCode: () => this.#invoke('share.invite'),
     };
     community = {
+        getPost: () => this.#invoke('community.getPost'),
+        qrCode: () => this.#invoke('community.qrCode'),
         openLink: (entry) => {
             const link = typeof entry === 'string' ? this.options.communityLinks?.[entry] : entry;
             return link
@@ -457,12 +626,19 @@ export class RhiHub {
         presence: (s) => this.#invoke('friends.presence', s),
         openView: () => this.#invoke('friends.openView'),
     };
-    revisit = { check: () => this.#invoke('revisit.check'), open: () => this.#invoke('revisit.open') };
+    get revisit() {
+        return {
+            homeProminent: !!this.uiHints.homeProminent && this.canUse('revisit.open'),
+            check: () => this.#invoke('revisit.check'),
+            open: () => this.#invoke('revisit.open'),
+        };
+    }
     shortcut = { add: () => this.#invoke('shortcut.add') };
     recordVideo = {
-        start: () => this.#invoke('recordVideo.start'),
+        start: (options) => this.#invoke('recordVideo.start', options),
+        mark: (kind) => this.#invoke('recordVideo.mark', kind),
         stop: () => this.#invoke('recordVideo.stop'),
-        share: (c) => this.#invoke('recordVideo.share', c),
+        share: (c, link) => this.#invoke('recordVideo.share', c, link),
     };
     purchase = { verifyOwnership: (id) => this.#invoke('purchase.verifyOwnership', id) };
     compliance = {

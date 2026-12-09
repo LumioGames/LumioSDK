@@ -70,16 +70,18 @@ const codes: Readonly<Record<string, FailureCode>> = {
 /** Preserve transport diagnostics while providing stable codes for the game's translations. */
 export function mapError(error: unknown, overrides?: Readonly<Record<string, FailureCode>>): Failure {
   const obj = error && typeof error === 'object' ? (error as Record<string, unknown>) : {};
-  const detail = String(obj.reason ?? obj.errMsg ?? obj.message ?? error);
+  if (obj.ok === false && failureCodes.some((code) => code === obj.code)) return error as Failure;
+  const detail = String(obj.detail ?? obj.reason ?? obj.errMsg ?? obj.message ?? error);
   const domName = obj.name === 'AbortError' || obj.name === 'NotAllowedError' ? obj.name : undefined;
   const nativeCode = String(
     domName ??
       obj.code ??
       obj.errCode ??
       obj.errno ??
+      obj.errNo ??
       obj.status ??
       obj.type ??
-      (lookup(codes, detail) ? detail : (obj.name ?? detail)),
+      (lookup(codes, detail) || failureCodes.some((code) => code === detail) ? detail : (obj.name ?? detail)),
   );
   const budgetCode =
     nativeCode === 'platform.budget' && typeof obj.reason === 'string' && obj.reason !== 'timeout'

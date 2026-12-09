@@ -2,6 +2,7 @@ import { connectLumioFromLaunch, type GamePlayer, type LumioSdk, type LumioSessi
 import {
   embeddedHints,
   type Capability,
+  type BoardQuery,
   type ChatMessage,
   type Driver,
   type DriverContext,
@@ -10,6 +11,10 @@ import {
   type SaveSlot,
   type SaveWrite,
 } from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { allowsDownload, downloadHandler, type SaveImage } from '../internal/download.js';
+import { inviteFrom } from '../internal/share.js';
 import { canonicalJson } from '../reliability.js';
 import { fail, fromNative, ok, type Result } from '../result.js';
 
@@ -37,6 +42,12 @@ export interface LumioOptions {
   /** Optional startup deadline. This is never passed as the bridge's subsequent RPC timeout. */
   readonly connectTimeoutMs?: number;
   readonly nativeAnalytics?: boolean;
+  readonly window?: Window;
+  /** Declaration from the launcher for a cross-origin frame whose sandbox tokens cannot be inspected. */
+  readonly allowsDownloads?: boolean;
+  readonly saveImage?: SaveImage;
+  readonly inviteParam?: string;
+  readonly onMuteChange?: (listener: (muted: boolean) => void) => () => void;
   readonly inviteCode?: () => string | null;
 }
 const capabilities: Partial<Record<Feature, string>> = {
@@ -118,14 +129,28 @@ function openBridge(ctx: DriverContext, options: LumioOptions, manual: boolean):
 }
 
 export function createLumioDriver(options: LumioOptions = {}): Driver {
+  const win = options.window ?? globalThis.window;
+  const downloads = options.allowsDownloads !== false && allowsDownload(win, options.allowsDownloads ?? !!win);
   return {
     id: 'lumio',
-    uiHints: { ...embeddedHints, shellShowsHealthSplash: true, shellHandlesPrivacy: true },
+    exclusive: true,
+    uiHints: {
+      ...embeddedHints,
+      shellShowsHealthSplash: true,
+      shellHandlesPrivacy: true,
+      allowsDownloads: downloads,
+    },
     async connect(ctx) {
       const loading = options.loading ?? 'manual';
       const sdk = await openBridge(ctx, options, loading === 'manual');
       ctx.onCleanup(() => sdk.dispose());
       if (sdk.disposed || ctx.signal.aborted) throw new Error('platform.bridge_disposed');
+      const runtime = browserRuntime(ctx, {
+        window: win,
+        locale: () => sdk.session.gameLocale || sdk.session.locale,
+        fullscreen: false,
+      });
+      if (options.onMuteChange) ctx.onCleanup(options.onMuteChange((muted) => ctx.setMuted(muted)));
       let account = newAccount();
       let session = sdk.session;
       let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -143,6 +168,12 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
           profile: session.signedIn && hasGrant() ? profileOf(session.self) : null,
         });
       }
+      function syncLocale(value?: string | null) {
+        const language = value || win?.navigator?.language;
+        ctx.setLocale(language);
+        if (language && win?.document?.documentElement)
+          win.document.documentElement.lang = language.replace(/_/g, '-');
+      }
       function apply(next: LumioSession, freshGrant = false) {
         const switched = session.self.playerId !== next.self.playerId || session.signedIn !== next.signedIn;
         if (switched) account = newAccount();
@@ -159,7 +190,7 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
           }, ONCE_MS);
           (expiry as unknown as { unref?(): void }).unref?.();
         }
-        ctx.setLocale(next.gameLocale || next.locale);
+        syncLocale(next.gameLocale || next.locale);
         publish();
       }
       apply(session);
@@ -168,14 +199,17 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
       ctx.onCleanup(
         sdk.onLocaleChange((locale, gameLocale) => {
           session = { ...session, locale, gameLocale };
-          ctx.setLocale(gameLocale || locale);
+          syncLocale(gameLocale || locale);
         }),
       );
       ctx.onCleanup(sdk.onDisposed(ctx.disconnected));
-      function describe(feature: Feature): Capability | undefined {
+      function describe(feature: Feature, q?: BoardQuery): Capability | undefined {
+        if (feature === 'leaderboard.query' && q && (q.scope === 'friends' || (q.period ?? 'all') !== 'all'))
+          return { state: 'not_wired' };
         if (feature === 'share.image')
           return { state: 'not_wired', reason: 'Shell exposes a share panel and no image export receipt' };
-        if (feature === 'loading.ready' && loading !== 'manual') return { state: 'off', reason: 'Automatic loading' };
+        if (feature === 'loading.ready' && loading !== 'manual')
+          return { state: 'off', reason: 'Automatic loading' };
         if ((feature === 'analytics.track' || feature === 'analytics.flush') && !options.nativeAnalytics)
           return { state: 'off', reason: 'Native analytics disabled' };
         const key = capabilities[feature];
@@ -205,8 +239,12 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
                 },
               }
             : undefined,
+        storageKind: browserStorageKind(win),
         onMessage: (fn) => sdk.chat.onMessage(fn),
         handlers: {
+          ...runtime,
+          ...browserStorage(win),
+          'media.saveImage': downloads ? downloadHandler(win, options.saveImage) : undefined,
           async profile() {
             const owner = account;
             const r = fromNative(await sdk.players.requestProfile());
@@ -217,7 +255,8 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
               return r;
             }
             apply({ ...session, self: r.value }, true);
-            if (!hasGrant()) return fail('platform.not_granted', r.value.profileGrant ?? 'Unconfirmed profile grant');
+            if (!hasGrant())
+              return fail('platform.not_granted', r.value.profileGrant ?? 'Unconfirmed profile grant');
             return ok(profileOf(r.value));
           },
           async 'profile.refresh'() {
@@ -354,7 +393,10 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
                 : r;
           },
           'share.invite': () =>
-            ok(options.inviteCode?.() ?? new URLSearchParams(globalThis.location?.search).get('inv')),
+            ok(
+              options.inviteCode?.() ??
+                inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam),
+            ),
           async 'compliance.feedback'() {
             const r = fromNative(await sdk.overlay.open('report'));
             return r.ok && r.value.opened ? ok(undefined) : r.ok ? fail('platform.error') : r;
