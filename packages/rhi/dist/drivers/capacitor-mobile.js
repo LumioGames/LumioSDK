@@ -1,0 +1,226 @@
+import { embeddedHints, } from '../contract.js';
+import { browserRuntime, listen } from '../internal/browser-runtime.js';
+import { localHandlers, memoryStorage } from '../internal/local.js';
+import { mobileAds } from '../internal/mobile-ads.js';
+import { publicLink } from '../internal/share.js';
+import { storageHandlers } from '../internal/storage.js';
+import { fail, ok } from '../result.js';
+export function createCapacitorMobileDriver(options = {}) {
+    const cap = Reflect.get(globalThis, 'Capacitor');
+    const platform = options.platform ?? cap?.getPlatform?.();
+    const p = options.plugins ?? cap?.Plugins;
+    const memory = memoryStorage();
+    return {
+        id: 'capacitor-mobile',
+        uiHints: {
+            ...embeddedHints,
+            shellControlsFullscreen: !p?.Fullscreen,
+            allowsPopups: !!p?.Browser,
+            privacy: p?.AdMob ? 'required' : 'none',
+        },
+        async connect(ctx) {
+            if (!p || (platform !== 'ios' && platform !== 'android'))
+                throw new Error('platform.not_wired');
+            const win = options.window ?? globalThis.window;
+            let locale;
+            let localeRead = 0;
+            async function language() {
+                if (!p?.Device)
+                    return;
+                const seq = ++localeRead;
+                const result = await p.Device.getLanguageTag().catch(() => null);
+                if (seq === localeRead && !ctx.signal.aborted && result?.value) {
+                    locale = result.value;
+                    ctx.setLocale(locale);
+                    if (win?.document?.documentElement)
+                        win.document.documentElement.lang = locale.replace(/_/g, '-');
+                }
+            }
+            let direction;
+            const handlers = browserRuntime(ctx, {
+                window: win,
+                locale: () => locale,
+                orientation: () => direction,
+                fullscreen: !p.Fullscreen,
+            });
+            await language();
+            listen(ctx, win, 'languagechange', () => {
+                void language();
+            });
+            const observe = async (handle) => {
+                const h = await handle;
+                ctx.onCleanup(() => {
+                    void Promise.resolve(h.remove()).catch(() => { });
+                });
+            };
+            if (p.ScreenOrientation) {
+                const plugin = p.ScreenOrientation;
+                const applyOrientation = ({ type }) => {
+                    if (!type.startsWith('landscape') && !type.startsWith('portrait'))
+                        return;
+                    direction = type.startsWith('landscape') ? 'landscape' : 'portrait';
+                    ctx.setOrientation(direction);
+                };
+                await observe(plugin.addListener('screenOrientationChange', applyOrientation));
+                const initial = await plugin.orientation().catch(() => null);
+                if (!direction && initial)
+                    applyOrientation(initial);
+                handlers['orientation.request'] = async (value) => {
+                    if (value === 'auto')
+                        await plugin.unlock();
+                    else
+                        await plugin.lock({ orientation: value });
+                    return ok(undefined);
+                };
+            }
+            if (p.Fullscreen) {
+                const plugin = p.Fullscreen;
+                let revision = 0;
+                const update = ({ active }) => {
+                    revision++;
+                    ctx.setFullscreen(active);
+                };
+                await observe(plugin.addListener('change', update));
+                const initial = await plugin.getState().catch(() => null);
+                if (!revision && initial)
+                    update(initial);
+                handlers['fullscreen.toggle'] = async (active) => {
+                    const observed = revision;
+                    const state = await plugin.setActive({ active });
+                    if (observed === revision)
+                        update(state);
+                    return ok(undefined);
+                };
+            }
+            if (p.App) {
+                let seen = false;
+                await observe(p.App.addListener('appStateChange', (e) => {
+                    seen = true;
+                    ctx.setVisibility(e.isActive, 'app');
+                    ctx.setFocus(e.isActive);
+                    if (e.isActive)
+                        void language();
+                }));
+                const state = await p.App.getState?.();
+                if (!seen && state)
+                    ctx.setVisibility(state.isActive, 'app');
+                if (platform === 'android')
+                    await observe(p.App.addListener('backButton', (e) => {
+                        if (ctx.signal.aborted || ctx.back())
+                            return;
+                        if (e.canGoBack)
+                            win?.history.back();
+                        else
+                            void p.App?.minimizeApp?.().catch(() => { });
+                    }));
+            }
+            if (p.Audio)
+                await observe(p.Audio.addListener('interruption', (e) => ctx.audioInterruption(e.phase)));
+            const prefs = p.Preferences;
+            Object.assign(handlers, localHandlers(prefs
+                ? {
+                    get: async (key) => (await prefs.get({ key })).value,
+                    set: (key, value) => prefs.set({ key, value }),
+                    remove: prefs.remove ? (key) => prefs.remove({ key }) : undefined,
+                }
+                : memory));
+            const services = platform === 'ios' ? p.GameCenter : p.PlayGames;
+            let identity = { signedIn: false, playerId: null };
+            let generation = 0;
+            const apply = (value) => {
+                generation++;
+                identity = value;
+                ctx.setSession(value);
+            };
+            if (services?.onPlayerChange)
+                await observe(services.onPlayerChange(apply));
+            if (services?.currentPlayer) {
+                const initial = generation;
+                const current = await services.currentPlayer().catch(() => null);
+                if (current && initial === generation)
+                    apply(current);
+            }
+            if (services?.signIn || identity.profile)
+                handlers.profile = async () => {
+                    if (!identity.profile && services?.signIn)
+                        apply(await services.signIn());
+                    return identity.profile
+                        ? ok(identity.profile)
+                        : fail(identity.signedIn ? 'platform.not_granted' : 'user.guest');
+                };
+            if (services?.submitScore)
+                handlers['leaderboard.submit'] = async (board, score, extra) => ok(await services.submitScore({ board, score, extra }));
+            if (services?.queryLeaderboard)
+                handlers['leaderboard.query'] = async (q) => ok(await services.queryLeaderboard(q));
+            if (services?.listAchievements)
+                handlers['achievements.list'] = async () => ok(await services.listAchievements());
+            if (services?.unlockAchievement)
+                handlers['achievements.unlock'] = async (id) => ok(await services.unlockAchievement({ id }));
+            const useKV = platform === 'ios' && !!p.ICloudKV && !services?.readSave && !services?.writeSave;
+            if (useKV)
+                Object.assign(handlers, storageHandlers(ctx, {
+                    get: async (key) => (await p.ICloudKV.get({ key })).value,
+                    set: async (key, value) => {
+                        await p.ICloudKV.set({ key, value });
+                    },
+                }));
+            if (services?.readSave)
+                handlers['cloudSave.read'] = async (slot) => ok(await services.readSave({ slot }));
+            if (services?.writeSave)
+                handlers['cloudSave.write'] = async (slot, value, expectedRevision) => ok(await services.writeSave({ slot, value, expectedRevision }));
+            if (p.PhotoLibrary)
+                handlers['media.saveImage'] = async (image) => {
+                    const r = await p.PhotoLibrary.saveImage(image);
+                    return ['saved', 'requested', 'cancelled'].includes(r?.outcome)
+                        ? ok(r.outcome)
+                        : fail('platform.error', 'Missing album receipt');
+                };
+            if (p.Share) {
+                handlers['share.link'] = async (link) => {
+                    const url = publicLink(options, link);
+                    if (!url.ok)
+                        return url;
+                    await p.Share.share({ title: link.title, text: link.text, url: url.value });
+                    return ok('opened');
+                };
+                handlers['share.image'] = async (image) => {
+                    if (!image.path)
+                        return fail('input.invalid', 'ShareSheet requires a local file URI');
+                    await p.Share.share({ title: image.title, files: [image.path] });
+                    return ok('opened');
+                };
+            }
+            if (p.Haptics)
+                handlers['haptics.impact'] = async (style) => {
+                    await p.Haptics.impact({
+                        style: { light: 'LIGHT', medium: 'MEDIUM', heavy: 'HEAVY' }[style],
+                    });
+                    return ok(undefined);
+                };
+            if (p.AdMob)
+                Object.assign(handlers, await mobileAds(ctx, p.AdMob, options.adUnits ?? {}, platform === 'ios' && !!options.requestTracking));
+            return {
+                handlers,
+                storageKind: prefs ? 'local' : 'memory',
+                community: p.Browser
+                    ? {
+                        openUrl: async (l) => {
+                            await p.Browser.open({ url: l.url });
+                            return ok(undefined);
+                        },
+                    }
+                    : undefined,
+                describe(f) {
+                    if (f === 'profile' && handlers.profile && !identity.profile)
+                        return { state: 'need_consent' };
+                    if (!identity.signedIn &&
+                        Object.hasOwn(handlers, f) &&
+                        (f.startsWith('leaderboard.') ||
+                            f.startsWith('achievements.') ||
+                            (!useKV && f.startsWith('cloudSave.'))))
+                        return { state: 'guest_restricted' };
+                },
+            };
+        },
+    };
+}

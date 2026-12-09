@@ -1,8 +1,8 @@
 import { ok } from '../result.js';
 import { completed, miniDriver, nativeButton, profileHandler } from '../minigame/runtime.js';
-import { miniShare, openData } from '../minigame/features.js';
+import { inviteQuery, miniShare, openData } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
-import { recorder } from '../minigame/recorder.js';
+import { highlightRanges, recorder } from '../minigame/recorder.js';
 export function createWechatDriver(options = {}) {
     return miniDriver('wechat', 'wx', options, (rt) => {
         const handlers = {
@@ -14,7 +14,20 @@ export function createWechatDriver(options = {}) {
             ...bannerAds(rt, 'createCustomAd', { adIntervals: 30 }),
         };
         if (rt.has('requirePrivacyAuthorize'))
-            handlers['compliance.privacy'] = () => completed(rt.call('requirePrivacyAuthorize'));
+            handlers['compliance.privacy'] = async () => {
+                const r = await completed(rt.call('requirePrivacyAuthorize'));
+                return !r.ok &&
+                    (r.code === 'user.cancel' ||
+                        r.code === 'platform.not_granted' ||
+                        /deny|denied|disagree|not authorized|refus|拒绝/i.test(r.detail ?? ''))
+                    ? { ...r, code: 'user.denied_privacy' }
+                    : r;
+            };
+        if (options.weData && rt.has('reportEvent'))
+            handlers['analytics.track'] = (event) => {
+                rt.invoke('reportEvent', event.name, event.props ?? {});
+                return ok('submitted');
+            };
         if (rt.has('createFeedbackButton'))
             handlers['compliance.feedback'] = () => completed(nativeButton(rt, 'createFeedbackButton'));
         const community = {};
@@ -26,7 +39,7 @@ export function createWechatDriver(options = {}) {
             Object.assign(handlers, recorder(rt, () => {
                 const rec = rt.invoke('getGameRecorder');
                 return {
-                    start: () => rec.start({ duration: 60 }),
+                    start: (duration) => rec.start({ duration }),
                     stop: () => rec.stop(),
                     subscribe(end, error) {
                         const stop = (e) => end(undefined, e?.duration);
@@ -38,10 +51,13 @@ export function createWechatDriver(options = {}) {
                         };
                     },
                 };
-            }, async (clip) => {
-                const r = await rt.call('operateGameRecorderVideo', { timeRange: [[0, clip.durationMs]] });
+            }, async (clip, link) => {
+                const r = await rt.call('operateGameRecorderVideo', {
+                    timeRange: highlightRanges(clip),
+                    query: inviteQuery(link?.inviteCode, options.inviteParam),
+                });
                 return r.ok ? ok('opened') : r;
             }));
         return { handlers, community };
-    });
+    }, { privacy: 'platform' });
 }

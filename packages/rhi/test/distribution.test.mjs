@@ -23,6 +23,9 @@ const ids = [
   'poki',
   'newgrounds',
   'sim',
+  'xiaohongshu',
+  'reddit-devvit',
+  'capacitor-mobile',
 ];
 const packageName = '@lumiogames/rhi';
 const forbiddenAds =
@@ -32,7 +35,7 @@ const absoluteRoot = resolve(root);
 
 test('manifest has exactly the supported ESM entry points and one optional runtime peer', async () => {
   assert.equal(manifest.name, packageName);
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.2.0');
   assert.equal(manifest.sideEffects, false);
   const entries = ['.', './minigame', ...ids.map((id) => './drivers/' + id)];
   assert.deepEqual(Object.keys(manifest.exports).sort(), entries.sort());
@@ -91,10 +94,36 @@ for (const id of ['core', 'minigame', ...ids]) {
     }
     if (id !== 'newgrounds') assert.doesNotMatch(js, /newgrounds\.io/);
     if (id === 'bilibili-mini') assert.doesNotMatch(js, /createInterstitialAd|createBannerAd|createCustomAd/);
+    if (id !== 'reddit-devvit') assert.doesNotMatch(js, /JOURNEY_RECEIPT|\/api\/rhi/);
+    if (id !== 'xiaohongshu') assert.doesNotMatch(js, /miniToolEnv|rewardAuthor/);
+    if (id !== 'capacitor-mobile') assert.doesNotMatch(js, /Capacitor|prepareRewardVideoAd|PlayGames/);
     if (id !== 'poki') assert.doesNotMatch(js, /PokiSDK/);
     if (id !== 'crazygames') assert.doesNotMatch(js, /CrazyGames/);
   });
 }
+test('Devvit client and server imports separately eliminate Redis transactions and browser transport', async () => {
+  for (const symbol of ['createRedditDevvitDriver', 'handleDevvitRequest']) {
+    const { outputFiles } = await build({
+      stdin: {
+        contents: 'export {' + symbol + '} from "@lumiogames/rhi/drivers/reddit-devvit"',
+        resolveDir: root,
+      },
+      bundle: true,
+      format: 'esm',
+      minify: true,
+      write: false,
+    });
+    const js = outputFiles[0].text;
+    if (symbol === 'createRedditDevvitDriver') {
+      assert.match(js, /\/api\/rhi/);
+      assert(!js.includes('rhi:board:'));
+    } else {
+      assert(js.includes('rhi:board:'));
+      assert(!js.includes('/api/rhi'));
+      assert(!js.includes('navigateTo'));
+    }
+  }
+});
 test('external file: install resolves built ESM and strict declarations without installing the Lumio peer', () => {
   // Keep the consumer outside the source package to avoid resolving its development peer through ancestors.
   const fixture = mkdtempSync(join(dirname(absoluteRoot), '.rhi-consumer-'));
@@ -138,7 +167,16 @@ test('external file: install resolves built ESM and strict declarations without 
     writeFileSync(join(fixture, 'consumer.ts'), source);
     assert.equal(run(process.execPath, ['consumer.mjs']).trim(), 'platform.not_wired');
     const tsc = createRequire(import.meta.url).resolve('typescript/bin/tsc');
-    run(process.execPath, [tsc, '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', 'consumer.ts']);
+    run(process.execPath, [
+      tsc,
+      '--strict',
+      '--noEmit',
+      '--target',
+      'ES2022',
+      '--module',
+      'NodeNext',
+      'consumer.ts',
+    ]);
     writeFileSync(
       join(fixture, 'mini.ts'),
       [

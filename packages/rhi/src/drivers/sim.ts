@@ -17,6 +17,8 @@ import {
   type PlayerProfile,
   type SaveSlot,
 } from '../contract.js';
+import { localHandlers, memoryStorage } from '../internal/local.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
 import { fail, ok, type FailureCode } from '../result.js';
 
 export interface SimOptions {
@@ -38,6 +40,7 @@ export interface SimDriver extends Driver {
   setLocale(locale: string): void;
 }
 export function createSimDriver(options: SimOptions = {}): SimDriver {
+  const storage = memoryStorage();
   const players = new Map<string, PlayerData>();
   const boards = new Map<string, Map<string, number>>();
   const chat = new Map<Channel, ChatMessage[]>();
@@ -48,14 +51,14 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
     playerId: options.playerId ?? 'sim_player',
     profile: options.profile,
   };
-  let locale = options.locale ?? 'en';
+  let locale = options.locale;
   const setSession = (next: Identity) => {
     identity = next;
     for (const ctx of contexts) ctx.setSession(next);
   };
   return {
     id: 'sim',
-    uiHints: embeddedHints,
+    uiHints: { ...embeddedHints, privacy: 'required' },
     setSession,
     setLocale(next) {
       locale = next;
@@ -68,6 +71,8 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
       ctx.onCleanup(() => {
         contexts.delete(ctx);
       });
+      let marks: { kind: string; atMs: number }[] = [],
+        started = 0;
       let recording = false,
         clip = 0;
       const player = () => {
@@ -80,6 +85,14 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
         return data;
       };
       const handlers: Handlers = {
+        ...browserRuntime(ctx, { locale: () => locale }),
+        ...localHandlers(storage),
+        'media.saveImage': () => ok('saved'),
+        'recordVideo.mark': (kind) => {
+          if (!recording || !kind) return fail('input.invalid');
+          marks.push({ kind, atMs: Date.now() - started });
+          return ok(undefined);
+        },
         profile() {
           const profile = identity.profile ?? { nickname: 'Sim Player', avatarUrl: null };
           setSession({ ...identity, profile });
@@ -94,7 +107,8 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
           slots.set(slot, { value: structuredClone(value), updatedAt: Date.now(), revision });
           return ok({ revision });
         },
-        'achievements.list': () => ok([...player().achievements].map((id): Achievement => ({ id, unlocked: true }))),
+        'achievements.list': () =>
+          ok([...player().achievements].map((id): Achievement => ({ id, unlocked: true }))),
         'achievements.unlock'(id) {
           const set = player().achievements;
           if (set.has(id)) return ok('already');
@@ -124,7 +138,8 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
                 isSelf: id === identity.playerId,
               }),
             );
-          const start = q.kind === 'top' ? 0 : Math.max(0, rows.findIndex((e) => e.isSelf) - Math.floor(q.limit / 2));
+          const start =
+            q.kind === 'top' ? 0 : Math.max(0, rows.findIndex((e) => e.isSelf) - Math.floor(q.limit / 2));
           return ok({ entries: rows.slice(start, start + q.limit) });
         },
         'chat.send'(channel, body) {
@@ -158,12 +173,14 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
         'recordVideo.start': () => {
           if (recording) return fail('platform.error', 'Busy');
           recording = true;
+          started = Date.now();
+          marks = [];
           return ok(undefined);
         },
         'recordVideo.stop': () => {
           if (!recording) return fail('platform.error', 'No recording');
           recording = false;
-          return ok({ id: String(++clip) });
+          return ok({ id: String(++clip), durationMs: Date.now() - started, marks: [...marks] });
         },
         'recordVideo.share': (c) => (clip > 0 && c.id === String(clip) ? ok('opened') : fail('input.invalid')),
         'purchase.verifyOwnership': (id) => ok(!!id && (options.owned ?? []).includes(id)),
@@ -185,13 +202,16 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
       for (const key of Object.keys(handlers) as Operation[]) injectFault(key);
       return {
         handlers,
+        storageKind: 'memory',
         onMessage(fn) {
           listeners.add(fn);
           return () => {
             listeners.delete(fn);
           };
         },
-        describe(f) {
+        describe(f, q) {
+          if (f === 'leaderboard.query' && q && ((q.period ?? 'all') !== 'all' || q.cursor))
+            return { state: 'not_wired' };
           if (
             !identity.signedIn &&
             (f.startsWith('cloudSave.') ||

@@ -1,4 +1,13 @@
-import { embeddedHints, type Driver, type Handlers } from '../contract.js';
+import {
+  embeddedHints,
+  type DecodeLegacyEnvelope,
+  type Driver,
+  type Handlers,
+  type ShareOptions,
+} from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { clipboard, copyLink, inviteFrom, type CopyText } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, mapError, ok, type Result } from '../result.js';
 
@@ -11,10 +20,15 @@ interface ComponentData {
   error?: { code?: number; message?: string };
   session?: { expired?: boolean; user?: NgUser };
   medals?: { id: number; unlocked: boolean }[];
+  score?: { value: number };
   scores?: { value: number; user: NgUser }[];
   slot?: { url?: string | null };
 }
-export interface NewgroundsOptions {
+export interface NewgroundsOptions extends ShareOptions {
+  readonly window?: Window;
+  readonly copy?: CopyText;
+  readonly decodeLegacyEnvelope?: DecodeLegacyEnvelope;
+  readonly scoreOrder?: 'asc' | 'desc';
   readonly appId: string;
   readonly sessionId?: string;
   readonly fetch?: typeof globalThis.fetch;
@@ -26,11 +40,13 @@ function numeric(id: string) {
 export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
   return {
     id: 'newgrounds',
+    privacyForExternalAnalytics: true,
     uiHints: embeddedHints,
     async connect(ctx) {
       if (!options.appId) throw new Error('platform.not_wired');
+      const win = options.window ?? globalThis.window;
       const fetch = options.fetch ?? globalThis.fetch;
-      const sessionId = options.sessionId ?? new URLSearchParams(globalThis.location?.search).get('ngio_session_id');
+      const sessionId = options.sessionId ?? new URLSearchParams(win?.location.search).get('ngio_session_id');
       async function call(component: string, parameters: object): Promise<Result<ComponentData>> {
         const request = {
           app_id: options.appId,
@@ -51,9 +67,11 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
         const body = (await res.json()) as {
           success: boolean;
           error?: { code: number; message: string };
-          result?: { data?: ComponentData };
+          result?: { data?: ComponentData } | { component?: string; data?: ComponentData }[];
         };
-        const data = body.result?.data;
+        const data = Array.isArray(body.result)
+          ? body.result.find((row) => !row.component || row.component === component)?.data
+          : body.result?.data;
         if (!body.success || !data?.success)
           return mapError(data?.error ?? body.error ?? { message: 'Invalid component response' });
         return ok(data);
@@ -61,7 +79,8 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
       let user: NgUser | undefined;
       if (sessionId) {
         const checked = await call('App.checkSession', {});
-        if (!checked.ok) throw Object.assign(new Error(checked.detail), { code: checked.nativeCode ?? checked.code });
+        if (!checked.ok)
+          throw Object.assign(new Error(checked.detail), { code: checked.nativeCode ?? checked.code });
         const session = checked.value.session;
         if (!session?.expired) user = session?.user;
       }
@@ -75,20 +94,28 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
         return r.value;
       };
       const handlers: Handlers = {
-        ...storageHandlers(ctx, {
-          async get(slot) {
-            if (!numeric(slot)) throw new Error('platform.invalid_input');
-            const data = unwrap(await call('CloudSave.loadSlot', { id: Number(slot) }));
-            if (!data.slot) throw new Error('Missing cloud slot');
-            if (!data.slot.url) return null;
-            const content = await fetch(data.slot.url, { signal: ctx.nativeSignal });
-            if (!content.ok) throw Object.assign(new Error('Slot download'), { status: content.status });
-            return content.text();
+        ...browserRuntime(ctx, { window: win, fullscreen: false }),
+        ...browserStorage(win),
+        ...storageHandlers(
+          ctx,
+          {
+            async get(slot) {
+              if (!numeric(slot)) throw new Error('platform.invalid_input');
+              const data = unwrap(await call('CloudSave.loadSlot', { id: Number(slot) }));
+              if (!data.slot) throw new Error('Missing cloud slot');
+              if (!data.slot.url) return null;
+              const content = await fetch(data.slot.url, { signal: ctx.nativeSignal });
+              if (!content.ok) throw Object.assign(new Error('Slot download'), { status: content.status });
+              return content.text();
+            },
+            async set(slot, data) {
+              unwrap(await call('CloudSave.setData', { id: Number(slot), data }));
+            },
           },
-          async set(slot, data) {
-            unwrap(await call('CloudSave.setData', { id: Number(slot), data }));
-          },
-        }),
+          undefined,
+          undefined,
+          options.decodeLegacyEnvelope,
+        ),
         profile: () => (user ? ok({ nickname: user.name, avatarUrl: null }) : fail('user.guest')),
         async 'achievements.list'() {
           const r = await call('Medal.getList', {});
@@ -103,16 +130,34 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
         },
         async 'leaderboard.submit'(board, value) {
           if (!numeric(board)) return fail('input.invalid', 'Numeric scoreboard ID required');
+          if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) return fail('input.invalid');
+          const current = ctx.captureSession();
+          const previous = await call('ScoreBoard.getScores', {
+            id: Number(board),
+            user: user!.id,
+            period: 'A',
+            limit: 1,
+          });
+          if (!current()) return fail('session.changed');
+          if (!previous.ok) return previous;
+          if (!Array.isArray(previous.value.scores)) return fail('platform.error', 'Missing prior scores');
+          const before = previous.value.scores[0]?.value;
           const r = await call('ScoreBoard.postScore', { id: Number(board), value });
-          return r.ok ? ok({}) : r;
+          if (!r.ok) return r;
+          const posted = r.value.score?.value;
+          if (typeof posted !== 'number') return fail('platform.error', 'Missing posted score');
+          const improved =
+            before === undefined || (options.scoreOrder === 'asc' ? posted < before : posted > before);
+          return ok({ stored: improved ? posted : before!, improved });
         },
         async 'leaderboard.query'(q) {
           if (!numeric(q.board)) return fail('input.invalid', 'Numeric scoreboard ID required');
-          if (q.kind === 'around' || q.scope === 'friends' || q.cursor) return fail('platform.not_wired');
+          if (q.kind === 'around' || q.cursor) return fail('platform.not_wired');
           const period = { all: 'A', day: 'D', week: 'W', month: 'M' }[q.period ?? 'all'];
           const r = await call('ScoreBoard.getScores', {
             id: Number(q.board),
             period,
+            ...(q.scope === 'friends' && { social: true }),
             limit: Math.min(q.limit, 100),
           });
           if (!r.ok) return r;
@@ -128,12 +173,24 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
           });
         },
       };
+      const copy = options.copy ?? clipboard(win?.navigator, win?.document);
+      if (copy) handlers['share.copyLink'] = handlers['share.link'] = copyLink(options, copy);
+      handlers['share.invite'] = () =>
+        ok(inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam));
       return {
         handlers,
-        describe: (f) =>
-          !user && f !== 'leaderboard.query' && Object.hasOwn(handlers, f)
-            ? { state: 'guest_restricted' }
-            : undefined,
+        storageKind: browserStorageKind(win),
+        describe: (f, q) =>
+          f === 'leaderboard.query' && q && (q.kind === 'around' || q.cursor)
+            ? { state: 'not_wired' }
+            : !user &&
+                (f === 'profile' ||
+                  f === 'leaderboard.submit' ||
+                  f.startsWith('cloudSave.') ||
+                  f.startsWith('achievements.') ||
+                  (f === 'leaderboard.query' && q?.scope === 'friends'))
+              ? { state: 'guest_restricted' }
+              : undefined,
       };
     },
   };

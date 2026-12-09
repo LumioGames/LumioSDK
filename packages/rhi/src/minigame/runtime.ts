@@ -1,6 +1,12 @@
 import {
   embeddedHints,
   type BoardQuery,
+  type Connection,
+  type Operation,
+  type ViewHandle,
+  type ViewportMetrics,
+  type ShareLink,
+  type ScoreExtra,
   type CommunityActions,
   type Driver,
   type DriverContext,
@@ -10,6 +16,10 @@ import {
   type PlayerProfile,
   type UiHints,
 } from '../contract.js';
+import { localHandlers, memoryStorage } from '../internal/local.js';
+import { emptyViewport } from '../internal/runtime-state.js';
+import { createRegionalAnalytics, type RegionalAnalyticsOptions } from '../analytics.js';
+import { inviteQuery, album, inviteFromLaunch } from './share.js';
 import { fail, mapError, ok, type Result } from '../result.js';
 
 export interface LaunchInfo {
@@ -21,16 +31,36 @@ export interface MiniOptions {
   readonly namespace?: object;
   readonly uiHints?: Partial<UiHints>;
   readonly adUnits?: Partial<Record<'rewarded' | 'interstitial' | 'banner', string>>;
+  readonly rewardedPlacements?: Readonly<Record<string, string>>;
   readonly bannerStyle?: Record<string, number>;
   readonly button?: { text?: string; style?: Record<string, string | number> };
-  readonly analyticsEndpoint?: string;
+  readonly analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
+  readonly analyticsHeaders?: RegionalAnalyticsOptions['headers'];
+  readonly encodeAnalytics?: RegionalAnalyticsOptions['encode'];
+  readonly passiveShare?: () => ShareLink & { imageUrl?: string };
+  readonly inviteParam?: string;
+  readonly recordDurationSeconds?: number;
   readonly resolveLogin?: (response: Readonly<Record<string, unknown>>) => MaybePromise<Identity>;
+  /** Game-localized strings for the matching open-data subdomain. */
+  readonly openDataLabels?: () => Readonly<Record<string, string>>;
+  /** Preserve the field names and value format of already-published open-data scores. */
+  readonly openDataScores?: (
+    board: string,
+    score: number,
+    extra?: ScoreExtra,
+  ) => readonly { key: string; value: string; order?: number }[];
   /** Implement using the game's open-data subdomain and its canvas protocol. */
-  readonly openDataView?: (context: object, view: BoardQuery | 'friends') => MaybePromise<Result<void>>;
+  readonly openDataView?: (
+    context: object,
+    view: BoardQuery | 'friends',
+  ) => MaybePromise<Result<void | ViewHandle>>;
 }
 type Method = (...args: unknown[]) => unknown;
 export const miniErrors = {
   '1004': 'ad.no_fill',
+  '21112': 'platform.not_wired',
+  '21500': 'platform.not_granted',
+  '21105': 'platform.error',
   '21101': 'user.guest',
   '10601': 'user.guest',
   '1005': 'platform.not_granted',
@@ -44,37 +74,103 @@ export class MiniRuntime {
   launch: LaunchInfo;
   readonly cold: LaunchInfo;
   identity: Identity = { signedIn: false, playerId: null };
+  metrics: ViewportMetrics = emptyViewport;
+  beforeLogin?: () => Promise<Result<void>>;
+  loginSuccess?: (reply: Record<string, unknown>) => boolean;
+  #loggingIn?: Promise<Result<void>>;
   constructor(
     readonly ns: object,
     readonly ctx: DriverContext,
     readonly options: MiniOptions,
   ) {
-    this.cold = this.launch = this.has('getLaunchOptionsSync') ? this.invoke<LaunchInfo>('getLaunchOptionsSync') : {};
+    this.cold = this.launch = this.read<LaunchInfo>('getLaunchOptionsSync') ?? {};
     const locale = () => {
-      const base = this.has('getAppBaseInfo')
-        ? this.invoke<{ language?: string; host?: { language?: string } }>('getAppBaseInfo')
-        : undefined;
+      const base = this.read<{ language?: string; host?: { language?: string } }>('getAppBaseInfo');
       ctx.setLocale(
-        base?.language ||
-          base?.host?.language ||
-          (this.has('getSystemInfoSync')
-            ? this.invoke<{ language?: string }>('getSystemInfoSync').language
-            : undefined),
+        base?.language || base?.host?.language || this.read<{ language?: string }>('getSystemInfoSync')?.language,
       );
     };
     locale();
-    if (this.has('onShow')) {
-      const show = (info: LaunchInfo) => {
-        if (!ctx.signal.aborted) {
-          this.launch = info;
-          locale();
-        }
-      };
-      this.invoke('onShow', show);
-      ctx.onCleanup(() => {
-        if (this.has('offShow')) this.invoke('offShow', show);
-      });
+    this.updateViewport();
+    this.on('Show', (info: LaunchInfo = {}) => {
+      this.launch = info;
+      locale();
+      this.updateViewport();
+      ctx.setVisibility(true);
+      ctx.setFocus(true);
+      ctx.changed();
+    });
+    this.on('Hide', () => {
+      ctx.setVisibility(false);
+      ctx.setFocus(false);
+    });
+    this.on(
+      'WindowResize',
+      (event?: {
+        windowWidth?: number;
+        windowHeight?: number;
+        size?: { windowWidth?: number; windowHeight?: number };
+      }) => this.updateViewport(event?.size ?? event),
+    );
+    this.on('DeviceOrientationChange', () => this.updateViewport());
+    this.on('AudioInterruptionBegin', () => ctx.audioInterruption('begin'));
+    this.on('AudioInterruptionEnd', () => ctx.audioInterruption('end'));
+    this.on('LanguageChange', (event: { language?: string }) =>
+      event?.language ? ctx.setLocale(event.language) : locale(),
+    );
+    if (this.has('showShareMenu')) void this.call('showShareMenu', { withShareTicket: true });
+    this.on('ShareAppMessage', () => {
+      const { title, text, inviteCode, imageUrl } = options.passiveShare?.() ?? {};
+      return { title: title ?? text, imageUrl, query: inviteQuery(inviteCode, options.inviteParam) };
+    });
+  }
+  read<T>(name: string): T | undefined {
+    try {
+      return this.has(name) ? this.invoke<T>(name) : undefined;
+    } catch {
+      return undefined;
     }
+  }
+  updateViewport(resize?: { windowWidth?: number; windowHeight?: number }) {
+    type Info = {
+      windowWidth: number;
+      windowHeight: number;
+      pixelRatio?: number;
+      safeArea?: { top: number; left: number; bottom: number; right: number };
+    };
+    const windowInfo = this.read<Info>('getWindowInfo');
+    const info = windowInfo?.windowWidth ? windowInfo : this.read<Info>('getSystemInfoSync');
+    const width = resize?.windowWidth ?? info?.windowWidth,
+      height = resize?.windowHeight ?? info?.windowHeight;
+    if (!width || !height) return;
+    const safe = info?.safeArea;
+    const capsule = this.read<{ bottom: number }>('getMenuButtonBoundingClientRect');
+    this.metrics = {
+      width,
+      height,
+      dpr: info?.pixelRatio || 1,
+      insets: {
+        top: Math.max(safe?.top || 0, capsule?.bottom || 0),
+        bottom: safe ? height - safe.bottom : 0,
+        left: safe?.left || 0,
+        right: safe ? width - safe.right : 0,
+      },
+    };
+    this.ctx.setViewport(this.metrics);
+  }
+  on<A extends unknown[]>(event: string, callback: (...args: A) => unknown) {
+    if (!this.has('on' + event)) return () => {};
+    let active = true;
+    const listener = (...args: A) => (active && !this.ctx.signal.aborted ? callback(...args) : undefined);
+    const off = () => {
+      if (!active) return;
+      active = false;
+      this.ctx.signal.removeEventListener('abort', off);
+      if (this.has('off' + event)) this.invoke('off' + event, listener);
+    };
+    this.invoke('on' + event, listener);
+    this.ctx.onCleanup(off);
+    return off;
   }
   has(name: string): boolean {
     return typeof Reflect.get(this.ns, name) === 'function';
@@ -108,17 +204,28 @@ export class MiniRuntime {
       }
     });
   }
-  async login() {
-    if (!this.has('login')) return;
-    const r = await this.call('login', { force: false });
-    if (r.ok) {
-      this.setIdentity(
-        (await this.options.resolveLogin?.(r.value)) ?? {
-          signedIn: r.value.isLogin !== false && (!!r.value.code || r.value.isLogin === true),
-          playerId: null,
-        },
-      );
+  login(): Promise<Result<void>> {
+    if (this.identity.signedIn) return Promise.resolve(ok(undefined));
+    return (this.#loggingIn ??= this.#login()
+      .catch(mapError)
+      .finally(() => {
+        this.#loggingIn = undefined;
+      }));
+  }
+  async #login(): Promise<Result<void>> {
+    if (!this.has('login')) return fail('platform.not_wired', 'Missing login');
+    if (this.beforeLogin) {
+      const ready = await this.beforeLogin();
+      if (!ready.ok) return ready;
     }
+    const r = await this.call('login', { force: false });
+    if (!r.ok) return r;
+    const signedIn =
+      this.loginSuccess?.(r.value) ?? (r.value.isLogin !== false && (!!r.value.code || r.value.isLogin === true));
+    const identity = (await this.options.resolveLogin?.(r.value)) ?? { signedIn, playerId: null };
+    if (this.ctx.signal.aborted) return fail('session.disposed');
+    this.setIdentity(identity);
+    return identity.signedIn ? ok(undefined) : fail('user.guest');
   }
   setIdentity(identity: Identity) {
     this.identity = identity;
@@ -127,6 +234,7 @@ export class MiniRuntime {
 }
 interface Button {
   onTap(cb: (info: UserInfoReply) => void): void;
+  offTap?(cb: (info: UserInfoReply) => void): void;
   destroy(): void;
   show?(): void;
 }
@@ -135,30 +243,68 @@ interface UserInfoReply {
   errMsg?: string;
 }
 
+const activeButton = new WeakMap<MiniRuntime, () => void>();
 export function nativeButton(rt: MiniRuntime, method: string, extra: object = {}): Promise<Result<UserInfoReply>> {
+  activeButton.get(rt)?.();
   return rt.wait((done) => {
+    const custom = rt.options.button?.style;
+    const width = Number(custom?.width ?? 160),
+      height = Number(custom?.height ?? 44);
+    const left = Number(custom?.left ?? Math.max(0, (rt.metrics.width - width) / 2));
+    const top = Number(custom?.top ?? Math.max(0, (rt.metrics.height - height) / 2));
     const button = rt.invoke<Button>(method, {
       type: 'text',
       text: rt.options.button?.text ?? 'Continue',
-      style: rt.options.button?.style ?? { left: 20, top: 40, width: 160, height: 44 },
+      style: { ...custom, width, height, left, top },
       ...extra,
     });
-    const cleanup = () => button.destroy();
-    rt.ctx.signal.addEventListener('abort', cleanup, { once: true });
-    button.onTap((info) => {
-      rt.ctx.signal.removeEventListener('abort', cleanup);
-      cleanup();
-      done(ok(info));
+    let closed = false;
+    const finish = (result: Result<UserInfoReply>) => {
+      if (closed) return;
+      closed = true;
+      activeButton.delete(rt);
+      rt.ctx.signal.removeEventListener('abort', cancel);
+      offHide();
+      offTouch();
+      try {
+        try {
+          button.offTap?.(tap);
+        } finally {
+          button.destroy();
+        }
+        done(result);
+      } catch (err) {
+        done(mapError(err));
+      }
+    };
+    const cancel = () => finish(fail('user.cancel'));
+    const tap = (info: UserInfoReply) => finish(ok(info));
+    const offHide = rt.on('Hide', cancel);
+    const offTouch = rt.on('TouchStart', (e: { touches?: { clientX: number; clientY: number }[] }) => {
+      const p = e.touches?.[0];
+      if (p && (p.clientX < left || p.clientX > left + width || p.clientY < top || p.clientY > top + height))
+        cancel();
     });
-    button.show?.();
+    activeButton.set(rt, cancel);
+    rt.ctx.onCleanup(cancel);
+    try {
+      button.onTap(tap);
+      if (!closed) button.show?.();
+    } catch (err) {
+      finish(mapError(err));
+    }
   });
 }
-export function profileHandler(rt: MiniRuntime, button: boolean): Handlers {
-  const method = button ? 'createUserInfoButton' : 'getUserInfo';
+export function profileHandler(
+  rt: MiniRuntime,
+  button: boolean,
+  method = button ? 'createUserInfoButton' : 'getUserInfo',
+  args: object = {},
+): Handlers {
   if (!rt.has(method)) return {};
   return {
     async profile() {
-      const opts = { withCredentials: false };
+      const opts = { withCredentials: false, ...args };
       const r = button ? await nativeButton(rt, method, opts) : await rt.call<UserInfoReply>(method, opts);
       if (!r.ok) return r;
       if (!r.value?.userInfo?.nickName) return fail('platform.not_granted', r.value?.errMsg);
@@ -178,19 +324,61 @@ export function miniDriver(
   bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
+    describe?: Connection['describe'];
+    gated?: readonly Operation[];
   },
   hints: Partial<UiHints> = {},
 ): Driver {
+  const host = options.namespace ?? Reflect.get(globalThis, namespace);
+  const nativePrivacy = host && typeof Reflect.get(host, 'requirePrivacyAuthorize') === 'function';
   return {
     id,
-    uiHints: { ...embeddedHints, ...hints, ...options.uiHints },
+    uiHints: {
+      ...embeddedHints,
+      ...hints,
+      ...options.uiHints,
+      ...(nativePrivacy && { privacy: 'platform' as const }),
+    },
     async connect(ctx) {
       const ns = options.namespace ?? Reflect.get(globalThis, namespace);
       if (!ns) throw new Error('platform.not_wired');
       const rt = new MiniRuntime(ns, ctx, options);
-      await rt.login();
-      if (ctx.signal.aborted) throw new Error('platform.bridge_disposed');
-      const { handlers, community = {} } = bind(rt);
+      const { handlers, community = {}, describe, gated = [] } = bind(rt);
+      if (rt.has('requirePrivacyAuthorize'))
+        handlers['compliance.privacy'] ??= async () => {
+          const r = await completed(rt.call('requirePrivacyAuthorize'));
+          return !r.ok &&
+            (r.code === 'user.cancel' ||
+              r.code === 'platform.not_granted' ||
+              /disagree|denied/i.test(r.detail ?? ''))
+            ? { ...r, code: 'user.denied_privacy' }
+            : r;
+        };
+      if (rt.has('login')) void rt.login();
+      const sync = rt.has('getStorageSync') && rt.has('setStorageSync');
+      const marker = '\u001erhi:';
+      Object.assign(
+        handlers,
+        localHandlers(
+          sync
+            ? {
+                get: (key) => {
+                  const raw = rt.invoke<unknown>('getStorageSync', key);
+                  if (raw == null || raw === '') return null;
+                  if (typeof raw !== 'string') throw new Error('input.invalid');
+                  return raw.startsWith(marker) ? raw.slice(marker.length) : raw;
+                },
+                set: (key, value) =>
+                  rt.invoke('setStorageSync', key, !value || value.startsWith(marker) ? marker + value : value),
+                remove: rt.has('removeStorageSync') ? (key) => rt.invoke('removeStorageSync', key) : undefined,
+              }
+            : memoryStorage(),
+        ),
+        album(rt),
+      );
+      if (rt.has('setDeviceOrientation'))
+        handlers['orientation.request'] = (direction) =>
+          completed(rt.call('setDeviceOrientation', { value: direction }));
       if (rt.has('setClipboardData'))
         community.copyUrl = (l) => completed(rt.call('setClipboardData', { data: l.url }));
       if (rt.has('previewImage'))
@@ -198,24 +386,33 @@ export function miniDriver(
           l.qrImage
             ? completed(rt.call('previewImage', { urls: [l.qrImage] }))
             : fail('input.invalid', 'Missing QR image');
-      handlers['share.invite'] ??= () => ok(rt.cold.query?.inv || null);
-      if (options.analyticsEndpoint && rt.has('request'))
-        handlers['analytics.track'] = async (event) => {
-          const r = await rt.call<{ statusCode: number }>('request', {
-            url: options.analyticsEndpoint,
-            method: 'POST',
-            data: event,
-          });
-          if (!r.ok) return r;
-          return r.value.statusCode >= 200 && r.value.statusCode < 300
-            ? ok('delivered')
-            : mapError({ status: r.value.statusCode });
-        };
+      handlers['share.invite'] ??= () => ok(inviteFromLaunch(rt.cold.query, options.inviteParam));
+      if (options.analyticsEndpoint && rt.has('request')) {
+        const transport = createRegionalAnalytics({
+          endpoints: options.analyticsEndpoint,
+          headers: options.analyticsHeaders,
+          encode: options.encodeAnalytics,
+          send: async ({ url, headers, data }) => {
+            const r = await rt.call<{ statusCode: number; data?: { cache?: string } }>('request', {
+              url,
+              method: 'POST',
+              header: headers,
+              data,
+            });
+            if (!r.ok) throw r;
+            return { status: r.value.statusCode, cache: r.value.data?.cache };
+          },
+        });
+        handlers['analytics.track'] = (event) => transport(event, ctx.region);
+      }
       return {
         handlers,
         community,
-        describe: (f) =>
-          f === 'profile' && handlers.profile && !rt.identity.profile ? { state: 'need_consent' } : undefined,
+        storageKind: sync ? 'local' : 'memory',
+        prepare: (f) => (gated.includes(f) && !rt.identity.signedIn ? rt.login() : undefined),
+        describe: (f, q) =>
+          describe?.(f, q) ??
+          (f === 'profile' && handlers.profile && !rt.identity.profile ? { state: 'need_consent' } : undefined),
       };
     },
   };

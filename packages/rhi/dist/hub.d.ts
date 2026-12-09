@@ -1,10 +1,13 @@
-import type { AnalyticsEvent, AnalyticsTransport, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityLink, Driver, Feature, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, UiHints, Unsubscribe } from './contract.js';
+import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityLink, Driver, Feature, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, UiHints, Unsubscribe } from './contract.js';
 import { SaveCoalescer } from './reliability.js';
-import { type Result } from './result.js';
+import { type Failure, type Result } from './result.js';
 export interface HubOptions {
     readonly disabled?: readonly Feature[];
     readonly middleware?: readonly Middleware[];
     readonly fallbackLocale?: string;
+    readonly region?: Region;
+    readonly storagePrefix?: string;
+    readonly privacy?: UiHints['privacy'];
     readonly maxSaveBytes?: Readonly<Record<string, number>>;
     readonly localUnlockedIds?: (identity: Session) => MaybePromise<readonly string[]>;
     readonly analytics?: AnalyticsTransport;
@@ -17,7 +20,7 @@ export interface HubOptions {
         readonly leaderboards?: Readonly<Record<string, string>>;
     };
 }
-export declare class RhiHub {
+export declare class RhiHub implements RhiRuntime {
     #private;
     readonly driver: Driver;
     private readonly options;
@@ -25,7 +28,7 @@ export declare class RhiHub {
     constructor(driver: Driver, options?: HubOptions);
     init(): Promise<Result<void>>;
     dispose(): void;
-    describe(feature: Feature): Capability;
+    describe(feature: Feature, query?: BoardQuery): Capability;
     availability(feature: Feature): import("./contract.js").Availability;
     canUse(feature: Feature): boolean;
     canRequest(feature: Feature): boolean;
@@ -37,6 +40,57 @@ export declare class RhiHub {
     get muted(): boolean;
     onMuteChange: (fn: (muted: boolean) => void) => Unsubscribe;
     get locale(): string;
+    get viewport(): {
+        readonly metrics: ViewportMetrics;
+    };
+    onViewportChange: (fn: (metrics: ViewportMetrics) => void) => Unsubscribe;
+    readonly onOrientationChange: (fn: (value: Orientation) => void) => Unsubscribe;
+    get orientation(): {
+        readonly current: Orientation;
+        onChange: (fn: (value: Orientation) => void) => Unsubscribe;
+        request: (value: Orientation | "auto") => Promise<Result<void>>;
+    };
+    get fullscreen(): {
+        readonly isSupported: boolean;
+        readonly isActive: boolean;
+        toggle: (active?: boolean) => Promise<Result<void>>;
+        onChange: (fn: (active: boolean) => void) => Unsubscribe;
+    };
+    onVisibilityChange: (fn: (visible: boolean) => void) => Unsubscribe;
+    onPause: (fn: () => void) => Unsubscribe;
+    onResume: (fn: () => void) => Unsubscribe;
+    onBlur: (fn: () => void) => Unsubscribe;
+    onAudioInterruption: (fn: (phase: AudioInterruption) => void) => Unsubscribe;
+    get lifecycle(): {
+        readonly visible: boolean;
+        onVisibilityChange: (fn: (visible: boolean) => void) => Unsubscribe;
+        onPause: (fn: () => void) => Unsubscribe;
+        onResume: (fn: () => void) => Unsubscribe;
+        onBlur: (fn: () => void) => Unsubscribe;
+        onAudioInterruption: (fn: (phase: AudioInterruption) => void) => Unsubscribe;
+        onBack: (fn: () => void) => Unsubscribe;
+    };
+    get storage(): {
+        readonly kind: import("./contract.js").StorageKind;
+        get: (key: string) => Promise<Result<string | null>>;
+        set: (key: string, value: string) => Promise<Result<void>>;
+        remove: (key: string) => Promise<Result<void>>;
+    };
+    readonly preferences: {
+        get: (key: string) => Promise<Result<Json>>;
+        set: (key: string, value: Json) => Promise<Result<void>>;
+        remove: (key: string) => Promise<Result<void>>;
+    };
+    readonly media: {
+        saveImage: (image: ShareImage) => Promise<Failure | {
+            readonly ok: true;
+            readonly value: import("./contract.js").ImageSaveOutcome;
+        }>;
+    };
+    readonly haptics: {
+        impact: (style?: "light" | "medium" | "heavy") => Promise<Result<void>>;
+    };
+    get autoCloud(): boolean | undefined;
     readonly profile: {
         requestProfile: () => Promise<Result<import("./contract.js").PlayerProfile>>;
         refresh: () => Promise<Result<import("./contract.js").PlayerProfile | null>>;
@@ -54,9 +108,9 @@ export declare class RhiHub {
         whenReconciled: () => Promise<Result<readonly string[]>>;
     };
     readonly leaderboard: {
-        submit: (board: string, score: number) => Promise<Result<import("./contract.js").ScoreReceipt>>;
+        submit: (board: string, score: number, extra?: ScoreExtra) => Promise<Result<import("./contract.js").ScoreReceipt>>;
         query: (q: BoardQuery) => Promise<Result<import("./contract.js").BoardPage>>;
-        openView: (q: BoardQuery) => Promise<Result<void>>;
+        openView: (q: BoardQuery) => Promise<Result<import("./contract.js").ViewHandle>>;
     };
     readonly chat: {
         send: (channel: Channel, text: string) => Promise<Result<import("./contract.js").ChatReceipt>>;
@@ -67,11 +121,15 @@ export declare class RhiHub {
         onMessage: (fn: ChatListener) => () => void;
     };
     readonly share: {
+        copyLink: (p?: ShareLink) => Promise<Result<import("./contract.js").ShareOutcome>>;
+        post: (p: SharePost) => Promise<Result<import("./contract.js").ShareOutcome>>;
         shareLink: (p?: ShareLink) => Promise<Result<import("./contract.js").ShareOutcome>>;
         shareImage: (p: ShareImage) => Promise<Result<import("./contract.js").ShareOutcome>>;
         readLaunchInviteCode: () => Promise<Result<string | null>>;
     };
     readonly community: {
+        getPost: () => Promise<Result<unknown>>;
+        qrCode: () => Promise<Result<string>>;
         openLink: (entry: CommunityLink | string) => Promise<Result<import("./contract.js").CommunityReceipt>>;
     };
     readonly ads: {
@@ -82,9 +140,10 @@ export declare class RhiHub {
     readonly friends: {
         list: () => Promise<Result<readonly import("./contract.js").Friend[]>>;
         presence: (s: string) => Promise<Result<void>>;
-        openView: () => Promise<Result<void>>;
+        openView: () => Promise<Result<import("./contract.js").ViewHandle>>;
     };
-    readonly revisit: {
+    get revisit(): {
+        homeProminent: boolean;
         check: () => Promise<Result<boolean>>;
         open: () => Promise<Result<void>>;
     };
@@ -92,9 +151,12 @@ export declare class RhiHub {
         add: () => Promise<Result<void>>;
     };
     readonly recordVideo: {
-        start: () => Promise<Result<void>>;
+        start: (options?: {
+            durationSeconds?: number;
+        }) => Promise<Result<void>>;
+        mark: (kind: string) => Promise<Result<void>>;
         stop: () => Promise<Result<Clip>>;
-        share: (c: Clip) => Promise<Result<import("./contract.js").ShareOutcome>>;
+        share: (c: Clip, link?: ShareLink) => Promise<Result<import("./contract.js").ShareOutcome>>;
     };
     readonly purchase: {
         verifyOwnership: (id?: string) => Promise<Result<boolean>>;

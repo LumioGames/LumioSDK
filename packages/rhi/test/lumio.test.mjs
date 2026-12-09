@@ -333,6 +333,7 @@ test('overlay, manual first-frame ready, shell hints, optional native analytics 
   assert.deepEqual(f.calls.analytics, [['start', { n: 1 }]]);
   assert.deepEqual(await hub.analytics.flush(), yes({ accepted: 1, dropped: 0 }));
   assert.deepEqual(hub.uiHints, {
+    privacy: 'platform',
     shellControlsFullscreen: true,
     shellHandlesPrivacy: true,
     shellShowsHealthSplash: true,

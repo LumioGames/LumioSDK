@@ -1,0 +1,109 @@
+import { fail, ok } from '../result.js';
+export function listen(ctx, target, event, fn) {
+    if (!target?.addEventListener)
+        return;
+    target.addEventListener(event, fn);
+    ctx.onCleanup(() => target.removeEventListener(event, fn));
+}
+export function browserRuntime(ctx, options = {}) {
+    const win = options.window ?? globalThis.window;
+    const doc = win?.document;
+    const language = options.locale;
+    const originalLang = doc?.documentElement?.lang;
+    if (language !== false) {
+        const locale = () => {
+            const value = language?.() || win?.navigator?.language || originalLang;
+            ctx.setLocale(value);
+            if (value && doc?.documentElement)
+                doc.documentElement.lang = value.replace(/_/g, '-');
+        };
+        locale();
+        listen(ctx, win, 'languagechange', locale);
+    }
+    const handlers = {};
+    if (!win) {
+        if (options.insets)
+            ctx.setViewport({
+                width: 0,
+                height: 0,
+                dpr: 1,
+                insets: { top: 0, right: 0, bottom: 0, left: 0, ...options.insets },
+            });
+        return handlers;
+    }
+    if (options.nativeViewport !== true) {
+        // Computed env() values use CSS pixels just like visualViewport and native safe-area insets.
+        const probe = doc?.body ? doc.createElement('div') : undefined;
+        if (probe) {
+            probe.style.cssText =
+                'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
+            doc.body.appendChild(probe);
+            ctx.onCleanup(() => probe.remove());
+        }
+        const update = () => {
+            if (typeof options.nativeViewport === 'function' && options.nativeViewport())
+                return;
+            const css = probe ? win.getComputedStyle(probe) : undefined;
+            const inset = (side, value) => Math.max(options.insets?.[side] ?? 0, parseFloat(value || '') || 0);
+            const m = {
+                width: win.visualViewport?.width ?? win.innerWidth,
+                height: win.visualViewport?.height ?? win.innerHeight,
+                dpr: win.devicePixelRatio || 1,
+                insets: {
+                    top: inset('top', css?.paddingTop),
+                    bottom: inset('bottom', css?.paddingBottom),
+                    left: inset('left', css?.paddingLeft),
+                    right: inset('right', css?.paddingRight),
+                },
+            };
+            ctx.setViewport(m, options.orientation?.());
+        };
+        update();
+        const resized = () => {
+            update();
+            options.onResize?.();
+        };
+        listen(ctx, win, 'resize', resized);
+        listen(ctx, win.visualViewport, 'resize', resized);
+        listen(ctx, win.screen?.orientation, 'change', resized);
+        const screen = win.screen?.orientation;
+        if (screen?.lock)
+            handlers['orientation.request'] = async (value) => {
+                if (value === 'auto')
+                    screen.unlock();
+                else
+                    await screen.lock(value);
+                return ok(undefined);
+            };
+    }
+    if (doc) {
+        const visibility = () => ctx.setVisibility(!doc.hidden, 'document');
+        visibility();
+        listen(ctx, doc, 'visibilitychange', visibility);
+    }
+    listen(ctx, win, 'pagehide', () => ctx.setVisibility(false, 'page'));
+    listen(ctx, win, 'pageshow', () => ctx.setVisibility(true, 'page'));
+    listen(ctx, win, 'blur', () => ctx.setFocus(false, 'window'));
+    listen(ctx, win, 'focus', () => ctx.setFocus(true, 'window'));
+    if (options.fullscreen !== false &&
+        doc?.fullscreenEnabled &&
+        doc.documentElement?.requestFullscreen &&
+        doc.exitFullscreen) {
+        const changed = () => ctx.setFullscreen(!!doc.fullscreenElement);
+        changed();
+        listen(ctx, doc, 'fullscreenchange', changed);
+        handlers['fullscreen.toggle'] = async (active) => {
+            if (!doc.fullscreenEnabled)
+                return fail('platform.not_granted');
+            if (active !== !!doc.fullscreenElement) {
+                if (active)
+                    await doc.documentElement.requestFullscreen();
+                else
+                    await doc.exitFullscreen();
+            }
+            changed();
+            return ok(undefined);
+        };
+    }
+    return handlers;
+}

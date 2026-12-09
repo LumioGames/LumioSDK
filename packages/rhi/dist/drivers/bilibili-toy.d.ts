@@ -1,5 +1,35 @@
-import { type Driver, type Identity } from '../contract.js';
+import { type Driver, type Identity, type DecodeLegacyEnvelope, type Insets, type Orientation, type ShareOptions } from '../contract.js';
+interface Rank {
+    ranked: boolean;
+    rank?: number;
+    score?: number;
+}
+interface Container {
+    viewport: {
+        width: number;
+        height: number;
+    };
+    safeArea: Insets;
+    orientation: Orientation;
+    immersive: boolean;
+}
 export interface ToySdk {
+    getContainerState?(): Promise<Container>;
+    onContainerChange?(fn: (state: Container) => void): () => void;
+    setContainerMode?(options: {
+        orientation?: Orientation | 'auto';
+        immersive?: boolean;
+    }): Promise<void>;
+    navigate?(options: {
+        type: 'space';
+        id: string;
+    }): Promise<void>;
+    getQrCode?(options: {
+        path: string;
+    }): Promise<{
+        url?: string;
+        base64?: string;
+    }>;
     isSupport(name: string): Promise<boolean>;
     getCloudStorage?(keys: string[]): Promise<Record<string, string>>;
     setCloudStorage?(items: Record<string, string>): Promise<unknown>;
@@ -22,7 +52,7 @@ export interface ToySdk {
     getMyRank?(args: {
         board: number;
         period: string;
-    }): Promise<unknown>;
+    }): Promise<Rank>;
     getUserProfile?(): Promise<{
         nickname: string;
         avatar?: string;
@@ -42,10 +72,15 @@ export interface ToySdk {
     }>;
     onPageClose?(cb: () => void): () => void;
 }
-export interface ToyOptions {
+export interface ToyOptions extends ShareOptions {
+    window?: Window;
+    authorId?: string;
+    decodeLegacyEnvelope?: DecodeLegacyEnvelope;
+    retryDelayMs?: number;
     sdk?: ToySdk;
     identity?: Identity;
     pagePath?: string;
     accountProbeBoard?: number;
 }
 export declare function createBilibiliToyDriver(options?: ToyOptions): Driver;
+export {};

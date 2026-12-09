@@ -1,18 +1,36 @@
 import { utf8ByteLength } from '../reliability.js';
 import { fail, mapError, ok } from '../result.js';
+/** Known 0.1-era game envelopes. Unrecognised objects must be decoded explicitly. */
+function legacySlot(row) {
+    if (!row || typeof row !== 'object' || !Object.hasOwn(row, 'rev'))
+        return;
+    const key = Object.hasOwn(row, 'data') ? 'data' : 'v';
+    if (!Object.hasOwn(row, key))
+        return;
+    return { revision: row.rev, updatedAt: row.updatedAt ?? row.at ?? 0, value: row[key] };
+}
 /** Platforms without a conditional-put API can detect observed stale data, but cannot offer server CAS. */
-export function storageHandlers(ctx, port, maxBytes, errors) {
+export function storageHandlers(ctx, port, maxBytes, errors, decodeLegacyEnvelope) {
     async function read(slot) {
         try {
             const raw = await port.get(slot);
-            if (raw == null)
+            if (raw == null || raw === '')
                 return ok(null);
-            const row = JSON.parse(raw);
-            if (!row ||
-                !Object.hasOwn(row, 'value') ||
-                !Number.isSafeInteger(row.revision) ||
-                row.revision < 1 ||
-                !Number.isFinite(row.updatedAt))
+            let parsed;
+            try {
+                parsed = JSON.parse(raw);
+            }
+            catch {
+                return fail('input.invalid', 'Malformed cloud save JSON');
+            }
+            const valid = (r) => !!r &&
+                typeof r === 'object' &&
+                Object.hasOwn(r, 'value') &&
+                Number.isSafeInteger(r.revision) &&
+                r.revision > 0 &&
+                Number.isFinite(r.updatedAt);
+            const row = valid(parsed) ? parsed : (decodeLegacyEnvelope?.(parsed, slot) ?? legacySlot(parsed));
+            if (!valid(row))
                 return fail('input.invalid', 'Invalid cloud save envelope');
             return ok(row);
         }

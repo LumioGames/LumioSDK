@@ -1,2 +1,5 @@
 import { type MiniOptions } from '../minigame/runtime.js';
-export declare function createWechatDriver(options?: MiniOptions): import("../contract.js").Driver;
+export interface WechatOptions extends MiniOptions {
+    readonly weData?: boolean;
+}
+export declare function createWechatDriver(options?: WechatOptions): import("../contract.js").Driver;

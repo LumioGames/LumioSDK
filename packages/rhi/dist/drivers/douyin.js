@@ -1,5 +1,5 @@
-import { miniDriver, profileHandler } from '../minigame/runtime.js';
-import { miniShare, sidebar } from '../minigame/features.js';
+import { completed, miniDriver, profileHandler } from '../minigame/runtime.js';
+import { inviteQuery, miniShare, sidebar } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
 import { recorder } from '../minigame/recorder.js';
 import { fail, ok } from '../result.js';
@@ -13,14 +13,94 @@ const adErrors = {
 };
 export function createDouyinDriver(options = {}) {
     return miniDriver('douyin', 'tt', options, (rt) => {
+        let consent = false;
+        rt.beforeLogin = async () => {
+            if (!rt.has('getPrivacySetting'))
+                return consent ? ok(undefined) : fail('user.denied_privacy');
+            const r = await rt.call('getPrivacySetting');
+            if (!r.ok)
+                return r;
+            consent = r.value.needAuthorization === false;
+            return consent ? ok(undefined) : fail('user.denied_privacy');
+        };
+        if (options.requestPrivacyConsent)
+            rt.on('NeedPrivacyAuthorization', async (resolve, info) => {
+                let agree = false;
+                try {
+                    agree = await options.requestPrivacyConsent(info?.referrer);
+                }
+                catch {
+                    agree = false;
+                }
+                finally {
+                    resolve({ event: agree && !rt.ctx.signal.aborted ? 'agree' : 'disagree' });
+                }
+            });
         const handlers = {
-            ...profileHandler(rt, false),
+            ...profileHandler(rt, false, 'getUserProfile', { desc: options.button?.text ?? '显示玩家昵称和头像' }),
             ...miniShare(rt, true, (p) => ({ channel: 'picture', extra: { picturePath: [p.path] } })),
             ...sidebar(rt, (info) => info.launch_from === 'homepage' && info.location === 'sidebar_card'),
             ...rewardedAds(rt, adErrors),
             ...interstitialAds(rt, adErrors),
             ...bannerAds(rt, 'createBannerAd', {}, adErrors),
         };
+        // On game hosts without a preflight prompt, a player's profile gesture triggers the native consent flow.
+        const profileTriggersPrivacy = !rt.has('requirePrivacyAuthorize') && rt.has('onNeedPrivacyAuthorization') && rt.has('getUserProfile');
+        if (profileTriggersPrivacy)
+            handlers.profile = async () => {
+                const r = await rt.call('getUserProfile', {
+                    desc: options.button?.text ?? '显示玩家昵称和头像',
+                });
+                if (!r.ok)
+                    return /privacy.*(denied|not authorized)|隐私.*拒绝/i.test(r.detail ?? '')
+                        ? { ...r, code: 'user.denied_privacy' }
+                        : r;
+                if (!r.value.userInfo?.nickName)
+                    return fail('platform.not_granted');
+                const verified = await rt.beforeLogin();
+                if (!verified.ok)
+                    return verified;
+                const login = await rt.login();
+                if (!login.ok)
+                    return login;
+                const profile = { nickname: r.value.userInfo.nickName, avatarUrl: r.value.userInfo.avatarUrl || null };
+                rt.setIdentity({ ...rt.identity, profile });
+                return ok(profile);
+            };
+        if (rt.has('getPrivacySetting') || rt.has('requirePrivacyAuthorize'))
+            handlers['compliance.privacy'] = async () => {
+                const state = await rt.beforeLogin();
+                if (!state.ok) {
+                    if (state.code !== 'user.denied_privacy')
+                        return state;
+                    if (!rt.has('requirePrivacyAuthorize')) {
+                        if (!options.requestPrivacyConsent ||
+                            !(await options.requestPrivacyConsent()) ||
+                            rt.ctx.signal.aborted)
+                            return state;
+                        const verified = await rt.beforeLogin();
+                        if (!verified.ok)
+                            return verified;
+                    }
+                    else {
+                        const r = await rt.call('requirePrivacyAuthorize');
+                        if (!r.ok)
+                            return r.code === 'user.cancel' ||
+                                r.code === 'platform.not_granted' ||
+                                /deny|denied|disagree|not authorized|refus|拒绝/i.test(r.detail ?? '')
+                                ? { ...r, code: 'user.denied_privacy' }
+                                : r;
+                        consent = true;
+                    }
+                }
+                void rt.login();
+                return ok(undefined);
+            };
+        if (rt.has('openFeedback'))
+            handlers['compliance.feedback'] = () => completed(rt.call('openFeedback'));
+        const community = {};
+        if (rt.has('openAwemeUserProfile'))
+            community.followAccount = () => completed(rt.call('openAwemeUserProfile'));
         if (rt.has('setImRankData'))
             handlers['leaderboard.submit'] = async (board, score) => {
                 if (!Number.isInteger(score) || score < 0 || score >= 2147483647)
@@ -38,13 +118,33 @@ export function createDouyinDriver(options = {}) {
                     relationType: q.scope === 'friends' ? 'friend' : 'all',
                     rankType: q.period ?? 'all',
                 });
-                return r.ok ? ok(undefined) : r;
+                return r.ok ? ok({ mode: 'native' }) : r;
             };
+        let recording;
+        let indices = [];
+        let clipped;
         if (rt.has('getGameRecorderManager') && rt.has('shareAppMessage'))
             Object.assign(handlers, recorder(rt, () => {
-                const rec = rt.invoke('getGameRecorderManager');
+                const rec = (recording = rt.invoke('getGameRecorderManager'));
                 return {
-                    start: () => rec.start({ duration: 60 }),
+                    start: (duration) => {
+                        indices = [];
+                        clipped = undefined;
+                        return rec.start({ duration });
+                    },
+                    mark: rec.recordClip && rec.clipVideo
+                        ? () => {
+                            const active = indices;
+                            return rt.wait((done, reject) => rec.recordClip({
+                                timeRange: [5, 3],
+                                success: ({ index }) => {
+                                    active.push(index);
+                                    done(ok(undefined));
+                                },
+                                fail: reject,
+                            }));
+                        }
+                        : undefined,
                     stop: () => rec.stop(),
                     subscribe(end, error) {
                         const stop = (r) => r?.videoPath ? end(r.videoPath) : error(new Error('Missing video path'));
@@ -56,10 +156,45 @@ export function createDouyinDriver(options = {}) {
                         };
                     },
                 };
-            }, async (clip) => {
-                const r = await rt.call('shareAppMessage', { channel: 'video', extra: { videoPath: clip.id } });
+            }, async (clip, link) => {
+                let videoPath = clip.id;
+                if (indices.length || (clip.durationMs ?? 0) > 60000) {
+                    if (!recording?.clipVideo)
+                        return fail('platform.not_wired', 'Native clipVideo unavailable');
+                    // Seven eight-second highlights fit within the sharing budget. A single mark uses native default order.
+                    const ranges = indices.length > 1
+                        ? { clipRange: indices.slice(-7) }
+                        : indices.length
+                            ? {}
+                            : { timeRange: [60, 0] };
+                    const video = await (clipped ??= rt.wait((done, reject) => recording.clipVideo({
+                        path: clip.id,
+                        ...ranges,
+                        success: (v) => done(v.videoPath ? ok(v.videoPath) : fail('platform.error', 'Missing clipped video')),
+                        fail: reject,
+                    })));
+                    if (!video.ok)
+                        return video;
+                    videoPath = video.value;
+                }
+                const r = await rt.call('shareAppMessage', {
+                    channel: 'video',
+                    extra: { videoPath },
+                    query: inviteQuery(link?.inviteCode, options.inviteParam),
+                });
+                if (!r.ok && r.nativeCode === '21105')
+                    return { ...r, code: 'input.invalid' };
                 return r.ok ? ok('opened') : r;
-            }));
-        return { handlers };
-    });
+            }, { minMs: 3000, minSeconds: 3, maxSeconds: 300 }));
+        return {
+            handlers,
+            community,
+            describe: (f, q) => f === 'leaderboard.openView' && q && (q.kind !== 'top' || q.period === 'month' || q.cursor)
+                ? { state: 'not_wired' }
+                : undefined,
+            gated: profileTriggersPrivacy
+                ? ['leaderboard.submit', 'leaderboard.openView']
+                : ['profile', 'leaderboard.submit', 'leaderboard.openView'],
+        };
+    }, { privacy: 'platform', homeProminent: true });
 }

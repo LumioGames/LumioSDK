@@ -1,30 +1,44 @@
 import { embeddedHints, } from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { allowsDownload, downloadHandler } from '../internal/download.js';
+import { browserStorage, browserStorageKind, localHandlers, memoryStorage } from '../internal/local.js';
+import { clipboard, copyLink, inviteFrom, publicLink } from '../internal/share.js';
 import { fail, ok } from '../result.js';
 export function createWebDriver(options = {}) {
     const win = options.window ?? globalThis.window;
-    const nav = options.navigator ?? globalThis.navigator;
+    const nav = options.navigator ?? win?.navigator ?? globalThis.navigator;
     const topLevel = !!win && win.top === win;
+    const shell = options.host === 'youtube-playables';
+    const memory = shell || options.storage === 'memory' || browserStorageKind(win) === 'memory' ? memoryStorage() : undefined;
     const hints = {
         ...embeddedHints,
         shellControlsFullscreen: !topLevel,
         allowsPopups: topLevel,
-        allowsDownloads: topLevel,
         ...options.uiHints,
+        allowsDownloads: options.uiHints?.allowsDownloads !== false && allowsDownload(win, options.uiHints?.allowsDownloads),
     };
     return {
         id: 'web',
-        uiHints: hints,
+        uiHints: shell ? { ...embeddedHints, shellHandlesPrivacy: true } : hints,
+        exclusive: shell,
+        nativeCommunityOnly: shell,
+        externalAnalytics: !shell,
         connect(ctx) {
-            const updateLocale = () => ctx.setLocale(nav?.language);
-            updateLocale();
-            win?.addEventListener('languagechange', updateLocale);
-            ctx.onCleanup(() => win?.removeEventListener('languagechange', updateLocale));
+            const handlers = {
+                ...browserRuntime(ctx, { window: win, locale: () => nav?.language, fullscreen: !shell }),
+                ...(memory ? localHandlers(memory) : browserStorage(win)),
+            };
+            if (shell)
+                return { handlers, storageKind: 'memory' };
+            const copy = clipboard(nav, win?.document, options.manualCopy);
             const community = {};
-            if (nav?.clipboard?.writeText)
+            if (copy) {
+                handlers['share.copyLink'] = copyLink(options, copy);
                 community.copyUrl = async (l) => {
-                    await nav.clipboard.writeText(l.url);
+                    await copy(l.url);
                     return ok(undefined);
                 };
+            }
             if (win?.open && hints.allowsPopups)
                 community.openUrl = (l) => {
                     const popup = win.open('about:blank', '_blank');
@@ -34,52 +48,38 @@ export function createWebDriver(options = {}) {
                     popup.location.replace(l.url);
                     return ok(undefined);
                 };
-            const handlers = {
-                'share.invite': () => ok(new URLSearchParams(win?.location.search).get('inv')),
-            };
-            if (nav?.share || nav?.clipboard?.writeText)
+            const doc = win?.document;
+            const policy = doc?.permissionsPolicy ?? doc?.featurePolicy;
+            const canShare = !!nav?.share && (policy?.allowsFeature('web-share') ?? true);
+            handlers['share.invite'] = () => ok(inviteFrom((k) => new URLSearchParams(win?.location?.search).get(k), options.inviteParam));
+            if (canShare || copy)
                 handlers['share.link'] = async (p) => {
-                    const raw = p.url || options.publicUrl;
-                    if (!raw)
-                        return fail('input.invalid', 'Provide a public share URL');
-                    let url;
-                    try {
-                        url = new URL(raw);
-                    }
-                    catch {
-                        return fail('input.invalid', 'Expected an absolute share URL');
-                    }
-                    if (!['http:', 'https:'].includes(url.protocol))
-                        return fail('input.invalid', 'Expected HTTP(S) URL');
-                    if (p.inviteCode)
-                        url.searchParams.set('inv', p.inviteCode);
-                    const data = { title: p.title, text: p.text, url: url.href };
-                    if (nav.share && (!nav.canShare || nav.canShare(data))) {
+                    const url = publicLink(options, p);
+                    if (!url.ok)
+                        return url;
+                    const data = { title: p.title, text: p.text, url: url.value };
+                    if (canShare && nav.share && (!nav.canShare || nav.canShare(data))) {
                         try {
                             await nav.share(data);
                             return ok('shared');
                         }
                         catch (e) {
-                            if (e?.name !== 'NotAllowedError' || !nav.clipboard?.writeText)
+                            if (e?.name !== 'NotAllowedError' || !copy)
                                 throw e;
                         }
                     }
-                    if (!nav.clipboard?.writeText)
-                        return fail('platform.not_wired');
-                    await nav.clipboard.writeText([p.text, url.href].filter(Boolean).join(' '));
-                    return ok('copied');
+                    return handlers['share.copyLink']?.(p) ?? fail('platform.not_wired');
                 };
-            if ((nav?.share && nav.canShare) || (hints.allowsDownloads && options.saveImage))
+            if (canShare && nav.canShare)
                 handlers['share.image'] = async (image) => {
-                    if (image.file && nav?.share && nav.canShare?.({ files: [image.file] })) {
-                        await nav.share({ title: image.title, files: [image.file] });
-                        return ok('shared');
-                    }
-                    return hints.allowsDownloads && options.saveImage
-                        ? options.saveImage(image)
-                        : fail('platform.not_wired', 'Image sharing unavailable');
+                    if (!image.file || !nav.canShare({ files: [image.file] }))
+                        return fail('platform.not_wired');
+                    await nav.share({ title: image.title, files: [image.file] });
+                    return ok('shared');
                 };
-            return { handlers, community };
+            if (hints.allowsDownloads)
+                handlers['media.saveImage'] = downloadHandler(win, options.saveImage);
+            return { handlers, community, storageKind: memory ? 'memory' : 'local' };
         },
     };
 }

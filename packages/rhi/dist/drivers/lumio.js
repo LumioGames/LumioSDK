@@ -1,5 +1,9 @@
 import { connectLumioFromLaunch } from '@lumiogames/sdk';
 import { embeddedHints, } from '../contract.js';
+import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { allowsDownload, downloadHandler } from '../internal/download.js';
+import { inviteFrom } from '../internal/share.js';
 import { canonicalJson } from '../reliability.js';
 import { fail, fromNative, ok } from '../result.js';
 const capabilities = {
@@ -75,15 +79,30 @@ function openBridge(ctx, options, manual) {
     });
 }
 export function createLumioDriver(options = {}) {
+    const win = options.window ?? globalThis.window;
+    const downloads = options.allowsDownloads !== false && allowsDownload(win, options.allowsDownloads ?? !!win);
     return {
         id: 'lumio',
-        uiHints: { ...embeddedHints, shellShowsHealthSplash: true, shellHandlesPrivacy: true },
+        exclusive: true,
+        uiHints: {
+            ...embeddedHints,
+            shellShowsHealthSplash: true,
+            shellHandlesPrivacy: true,
+            allowsDownloads: downloads,
+        },
         async connect(ctx) {
             const loading = options.loading ?? 'manual';
             const sdk = await openBridge(ctx, options, loading === 'manual');
             ctx.onCleanup(() => sdk.dispose());
             if (sdk.disposed || ctx.signal.aborted)
                 throw new Error('platform.bridge_disposed');
+            const runtime = browserRuntime(ctx, {
+                window: win,
+                locale: () => sdk.session.gameLocale || sdk.session.locale,
+                fullscreen: false,
+            });
+            if (options.onMuteChange)
+                ctx.onCleanup(options.onMuteChange((muted) => ctx.setMuted(muted)));
             let account = newAccount();
             let session = sdk.session;
             let expiry;
@@ -99,6 +118,12 @@ export function createLumioDriver(options = {}) {
                     playerId: session.self.playerId,
                     profile: session.signedIn && hasGrant() ? profileOf(session.self) : null,
                 });
+            }
+            function syncLocale(value) {
+                const language = value || win?.navigator?.language;
+                ctx.setLocale(language);
+                if (language && win?.document?.documentElement)
+                    win.document.documentElement.lang = language.replace(/_/g, '-');
             }
             function apply(next, freshGrant = false) {
                 const switched = session.self.playerId !== next.self.playerId || session.signedIn !== next.signedIn;
@@ -117,7 +142,7 @@ export function createLumioDriver(options = {}) {
                     }, ONCE_MS);
                     expiry.unref?.();
                 }
-                ctx.setLocale(next.gameLocale || next.locale);
+                syncLocale(next.gameLocale || next.locale);
                 publish();
             }
             apply(session);
@@ -125,10 +150,12 @@ export function createLumioDriver(options = {}) {
             ctx.onCleanup(sdk.onSessionChange((next) => apply(next)));
             ctx.onCleanup(sdk.onLocaleChange((locale, gameLocale) => {
                 session = { ...session, locale, gameLocale };
-                ctx.setLocale(gameLocale || locale);
+                syncLocale(gameLocale || locale);
             }));
             ctx.onCleanup(sdk.onDisposed(ctx.disconnected));
-            function describe(feature) {
+            function describe(feature, q) {
+                if (feature === 'leaderboard.query' && q && (q.scope === 'friends' || (q.period ?? 'all') !== 'all'))
+                    return { state: 'not_wired' };
                 if (feature === 'share.image')
                     return { state: 'not_wired', reason: 'Shell exposes a share panel and no image export receipt' };
                 if (feature === 'loading.ready' && loading !== 'manual')
@@ -167,8 +194,12 @@ export function createLumioDriver(options = {}) {
                         },
                     }
                     : undefined,
+                storageKind: browserStorageKind(win),
                 onMessage: (fn) => sdk.chat.onMessage(fn),
                 handlers: {
+                    ...runtime,
+                    ...browserStorage(win),
+                    'media.saveImage': downloads ? downloadHandler(win, options.saveImage) : undefined,
                     async profile() {
                         const owner = account;
                         const r = fromNative(await sdk.players.requestProfile());
@@ -321,7 +352,8 @@ export function createLumioDriver(options = {}) {
                                 ? fail('platform.error', 'Share panel did not open')
                                 : r;
                     },
-                    'share.invite': () => ok(options.inviteCode?.() ?? new URLSearchParams(globalThis.location?.search).get('inv')),
+                    'share.invite': () => ok(options.inviteCode?.() ??
+                        inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam)),
                     async 'compliance.feedback'() {
                         const r = fromNative(await sdk.overlay.open('report'));
                         return r.ok && r.value.opened ? ok(undefined) : r.ok ? fail('platform.error') : r;

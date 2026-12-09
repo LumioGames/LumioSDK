@@ -1,10 +1,13 @@
+import { tapArchives } from '../minigame/tap-archives.js';
 import { miniDriver, profileHandler } from '../minigame/runtime.js';
 import { inviteQuery, readInviteQuery } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
 import { fail, mapError, ok } from '../result.js';
 export function createTaptapDriver(options = {}) {
     return miniDriver('taptap', 'tap', options, (rt) => {
+        const boardId = (q) => !q.period || q.period === 'all' ? q.board : options.periodBoards?.[q.board]?.[q.period];
         const handlers = {
+            ...tapArchives(rt),
             ...profileHandler(rt, true),
             ...rewardedAds(rt),
             ...interstitialAds(rt),
@@ -14,11 +17,12 @@ export function createTaptapDriver(options = {}) {
             handlers['share.link'] = async (link) => {
                 const r = await rt.call('showShareboard', {
                     templateId: options.shareTemplateId,
-                    sceneParam: inviteQuery(link.inviteCode),
+                    sceneParam: inviteQuery(link.inviteCode, options.inviteParam),
                 });
                 return r.ok ? ok('opened') : r;
             };
-        handlers['share.invite'] = () => ok(readInviteQuery(rt.cold.query?.sceneParam) ?? readInviteQuery(rt.launch.query?.sceneParam));
+        handlers['share.invite'] = () => ok(readInviteQuery(rt.cold.query?.sceneParam, options.inviteParam) ??
+            readInviteQuery(rt.launch.query?.sceneParam, options.inviteParam));
         if (rt.has('getLeaderboardManager')) {
             const manager = rt.invoke('getLeaderboardManager');
             const call = (method, args) => rt.wait((done) => manager[method]({
@@ -26,6 +30,8 @@ export function createTaptapDriver(options = {}) {
                 callback: {
                     onSuccess: (value) => done(ok(value)),
                     onFailure: (code, message) => done(mapError({ code, message }, {
+                        1025: 'platform.not_granted',
+                        500000: 'input.invalid',
                         103: 'user.denied_privacy',
                         104: 'user.denied_privacy',
                         500001: 'platform.not_granted',
@@ -36,26 +42,36 @@ export function createTaptapDriver(options = {}) {
             }));
             let self;
             handlers['leaderboard.submit'] = async (board, score) => {
-                const r = await call('submitScores', { scores: [{ leaderboardId: board, score }] });
+                if (!Number.isInteger(score) || score <= 0)
+                    return fail('input.invalid', 'Score must be positive');
+                const ids = [...new Set([board, ...Object.values(options.periodBoards?.[board] ?? {})])];
+                const r = await call('submitScores', { scores: ids.map((leaderboardId) => ({ leaderboardId, score })) });
                 if (!r.ok)
                     return r;
-                const row = r.value.results[0];
+                const row = r.value.results.find((item) => item.leaderboardId === board) ??
+                    (r.value.results.length === 1 && !r.value.results[0]?.leaderboardId ? r.value.results[0] : undefined);
                 if (!row)
                     return fail('platform.error', 'Missing score receipt');
                 self = row.openid;
                 return ok({ stored: row.scoreResult.rawScore, improved: row.scoreResult.newBest });
             };
             handlers['leaderboard.query'] = async (q) => {
-                if ((q.scope ?? 'global') !== 'global' || (q.period ?? 'all') !== 'all' || q.cursor)
+                const leaderboardId = boardId(q);
+                if (!leaderboardId || (q.kind === 'around' && q.cursor))
                     return fail('platform.not_wired');
                 const around = q.kind === 'around';
+                const periodToken = q.period && q.period !== 'all' ? options.periodToken?.(leaderboardId, q.period) : undefined;
                 const r = await call(around ? 'loadPlayerCenteredScores' : 'loadLeaderboardScores', {
-                    leaderboardId: q.board,
-                    collection: 'public',
+                    leaderboardId,
+                    ...(periodToken && { periodToken }),
+                    ...(q.cursor && { continuationToken: q.cursor }),
+                    collection: q.scope === 'friends' ? 'friends' : 'public',
                     ...(around ? { maxCount: Math.min(25, q.limit) } : { maxSize: Math.min(200, q.limit) }),
                 });
                 return r.ok
                     ? ok({
+                        ...(r.value.isTruncated &&
+                            r.value.nextContinuationToken && { nextCursor: r.value.nextContinuationToken }),
                         entries: r.value.scores.map((s) => ({
                             rank: s.rank,
                             score: s.score,
@@ -67,6 +83,12 @@ export function createTaptapDriver(options = {}) {
                     : r;
             };
         }
-        return { handlers };
-    });
+        return {
+            handlers,
+            gated: ['profile', 'leaderboard.submit', 'leaderboard.query', 'cloudSave.read', 'cloudSave.write'],
+            describe: (f, q) => f === 'leaderboard.query' && q && (!boardId(q) || (q.kind === 'around' && q.cursor))
+                ? { state: 'not_wired' }
+                : undefined,
+        };
+    }, { privacy: 'required' });
 }
