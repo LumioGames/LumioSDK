@@ -58,6 +58,28 @@ export function createWechatDriver(options = {}) {
                 });
                 return r.ok ? ok('opened') : r;
             }));
-        return { handlers, community };
+        return {
+            handlers,
+            community,
+            resolveCommunity({ entry, actions, hasFeedback, target }) {
+                if (entry === 'feedback') {
+                    return hasFeedback ? { state: 'available', action: 'feedback' } : { state: 'off' };
+                }
+                if (entry === 'group') {
+                    return actions.gameClub
+                        ? { state: 'available', action: 'gameClub' }
+                        : { state: 'off', reason: 'WeChat requires native Game Club for community entry' };
+                }
+                if (entry === 'site') {
+                    return options.serviceChat === true && actions.serviceChat
+                        ? { state: 'available', action: 'serviceChat' }
+                        : { state: 'off', reason: 'WeChat forbids external website links without serviceChat' };
+                }
+                if ((entry === 'terms' || entry === 'privacy') && target?.url && actions.copyUrl) {
+                    return { state: 'available', action: 'copyUrl' };
+                }
+                return { state: 'off', reason: 'WeChat restricts off-platform traffic diversion' };
+            },
+        };
     }, { privacy: 'platform' });
 }

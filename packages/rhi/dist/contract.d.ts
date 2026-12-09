@@ -69,6 +69,9 @@ export interface RhiRuntime {
     };
     readonly muted: boolean;
     onMuteChange(fn: (muted: boolean) => void): Unsubscribe;
+    /** True only when the outer platform host or an active ad explicitly requests mute (excludes transient window blur/visibility). */
+    readonly hostMuted: boolean;
+    onHostMuteChange(fn: (muted: boolean) => void): Unsubscribe;
 }
 export type ViewHandle = {
     readonly mode: 'native';
@@ -191,13 +194,54 @@ export interface SharePost {
 }
 export type ShareOutcome = 'opened' | 'shared' | 'copied' | 'requested';
 export type CommunityAction = 'openUrl' | 'copyUrl' | 'showQr' | 'gameClub' | 'serviceChat' | 'followAccount' | 'appreciation' | 'openPost';
+export type CommunityEntryId = 'site' | 'group' | 'feedback' | 'terms' | 'privacy';
+export type CommunityPlacement = 'title' | 'menu' | 'legal';
+export interface CommunityTarget {
+    readonly url?: string | null;
+    readonly qrImage?: string | null;
+}
+export type CommunityResolvedAction = CommunityAction | 'feedback';
+export type CommunityDecision = {
+    readonly state: 'available';
+    readonly action: CommunityResolvedAction;
+} | {
+    readonly state: 'pending' | 'off' | 'not_wired';
+    readonly reason?: string;
+    readonly code?: FailureCode;
+};
+export interface CommunityPolicyContext {
+    readonly driverId: string;
+    readonly entry: string;
+    readonly placement: CommunityPlacement;
+    readonly target?: CommunityTarget;
+    readonly actions: CommunityActions;
+    readonly uiHints: UiHints;
+    readonly hasFeedback: boolean;
+    readonly hasDirectHandler: boolean;
+    readonly nativeCommunityOnly: boolean;
+}
+export type SupportAuthorKind = 'rewardedAd' | 'appreciation' | 'followAccount';
+export interface SupportAuthorOptions {
+    /** Set to false when ad-based support is temporarily inapplicable (e.g., all-day ad-free already granted). */
+    readonly allowAd?: boolean;
+    readonly placement?: string;
+}
+export interface SupportAuthorDecision {
+    readonly state: Availability;
+    readonly kind?: SupportAuthorKind;
+    readonly reason?: string;
+    readonly code?: FailureCode;
+}
+export interface SupportAuthorReceipt {
+    readonly kind: SupportAuthorKind;
+}
 export interface CommunityLink {
     readonly action: CommunityAction;
     readonly url?: string;
     readonly qrImage?: string;
 }
 export interface CommunityReceipt {
-    readonly action: CommunityAction;
+    readonly action: CommunityResolvedAction;
     readonly fallbackFrom?: CommunityAction;
 }
 export type CommunityActions = Partial<Record<CommunityAction, (link: CommunityLink) => MaybePromise<Result<void>>>>;
@@ -323,6 +367,7 @@ export interface Connection {
     describe?(feature: Feature, query?: BoardQuery): Capability | undefined;
     onMessage?(listener: ChatListener): Unsubscribe;
     readonly community?: CommunityActions;
+    resolveCommunity?(ctx: CommunityPolicyContext): CommunityDecision | undefined;
 }
 export interface Driver {
     readonly id: string;

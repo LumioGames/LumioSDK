@@ -1,6 +1,7 @@
 import { type LumioSdk } from '@lumiogames/sdk';
 import { type Driver } from '../contract.js';
 import { type SaveImage } from '../internal/download.js';
+import { type CopyText } from '../internal/share.js';
 export type LumioBridge = Pick<LumioSdk, 'session' | 'disposed' | 'dispose' | 'onDisposed' | 'onLocaleChange' | 'onSessionChange' | 'players' | 'achievements' | 'leaderboard' | 'overlay' | 'loading' | 'analytics'> & {
     save: Pick<LumioSdk['save'], 'read' | 'write'>;
     chat: Pick<LumioSdk['chat'], 'send' | 'history' | 'onMessage'>;
@@ -20,5 +21,6 @@ export interface LumioOptions {
     readonly inviteParam?: string;
     readonly onMuteChange?: (listener: (muted: boolean) => void) => () => void;
     readonly inviteCode?: () => string | null;
+    readonly manualCopy?: CopyText;
 }
 export declare function createLumioDriver(options?: LumioOptions): Driver;

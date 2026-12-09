@@ -168,6 +168,15 @@ export function createSimDriver(options = {}) {
             return {
                 handlers,
                 storageKind: 'memory',
+                resolveCommunity({ entry, target, hasFeedback }) {
+                    if (entry === 'feedback' && hasFeedback)
+                        return { state: 'available', action: 'feedback' };
+                    if (target?.url)
+                        return { state: 'available', action: 'openUrl' };
+                    if (target?.qrImage)
+                        return { state: 'available', action: 'showQr' };
+                    return { state: 'not_wired', reason: 'Missing community URL' };
+                },
                 onMessage(fn) {
                     listeners.add(fn);
                     return () => {

@@ -86,6 +86,7 @@ export declare function profileHandler(rt: MiniRuntime, button: boolean, method?
 export declare function miniDriver(id: string, namespace: string, options: MiniOptions, bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
+    resolveCommunity?: Connection['resolveCommunity'];
     describe?: Connection['describe'];
     gated?: readonly Operation[];
 }, hints?: Partial<UiHints>): Driver;

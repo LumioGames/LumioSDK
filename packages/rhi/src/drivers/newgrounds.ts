@@ -1,5 +1,6 @@
 import {
   embeddedHints,
+  type CommunityActions,
   type DecodeLegacyEnvelope,
   type Driver,
   type Handlers,
@@ -38,13 +39,14 @@ function numeric(id: string) {
   return /^\d+$/.test(id) && Number.isSafeInteger(Number(id));
 }
 export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
+  const win = options.window ?? globalThis.window;
+  const topLevel = !!win && win.top === win;
   return {
     id: 'newgrounds',
     privacyForExternalAnalytics: true,
-    uiHints: embeddedHints,
+    uiHints: { ...embeddedHints, allowsPopups: topLevel },
     async connect(ctx) {
       if (!options.appId) throw new Error('platform.not_wired');
-      const win = options.window ?? globalThis.window;
       const fetch = options.fetch ?? globalThis.fetch;
       const sessionId = options.sessionId ?? new URLSearchParams(win?.location.search).get('ngio_session_id');
       async function call(component: string, parameters: object): Promise<Result<ComponentData>> {
@@ -174,11 +176,28 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
         },
       };
       const copy = options.copy ?? clipboard(win?.navigator, win?.document);
-      if (copy) handlers['share.copyLink'] = handlers['share.link'] = copyLink(options, copy);
+      const community: CommunityActions = {};
+      if (copy) {
+        handlers['share.copyLink'] = handlers['share.link'] = copyLink(options, copy);
+        community.copyUrl = async (l) => {
+          await copy(l.url!);
+          return ok(undefined);
+        };
+      }
+      if (win?.open && topLevel) {
+        community.openUrl = (l) => {
+          const popup = win.open('about:blank', '_blank');
+          if (!popup) return fail('platform.not_granted', 'Popup blocked');
+          popup.opener = null;
+          popup.location.replace(l.url!);
+          return ok(undefined);
+        };
+      }
       handlers['share.invite'] = () =>
         ok(inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam));
       return {
         handlers,
+        community: Object.keys(community).length ? community : undefined,
         storageKind: browserStorageKind(win),
         describe: (f, q) =>
           f === 'leaderboard.query' && q && (q.kind === 'around' || q.cursor)

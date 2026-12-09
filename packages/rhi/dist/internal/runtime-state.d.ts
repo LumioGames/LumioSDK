@@ -15,8 +15,10 @@ export declare class RuntimeState {
     readonly blurs: EventList<[]>;
     readonly interruptions: EventList<[AudioInterruption]>;
     readonly muteChanges: EventList<[boolean]>;
+    readonly hostMuteChanges: EventList<[boolean]>;
     readonly backs: EventList<[]>;
     get muted(): boolean;
+    get hostMuted(): boolean;
     get visible(): boolean;
     setViewport(m: ViewportMetrics, orientation?: Orientation): void;
     setFullscreen(active: boolean): void;

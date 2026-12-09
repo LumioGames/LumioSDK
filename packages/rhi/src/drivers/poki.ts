@@ -23,6 +23,7 @@ export interface PokiOptions extends ShareOptions {
 export function createPokiDriver(options: PokiOptions = {}): Driver {
   return {
     id: 'poki',
+    nativeCommunityOnly: true,
     uiHints: { ...embeddedHints, shellHandlesPrivacy: true },
     externalAnalytics: false,
     async connect(ctx) {

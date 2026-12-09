@@ -3,7 +3,7 @@ import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { allowsDownload, downloadHandler } from '../internal/download.js';
-import { inviteFrom } from '../internal/share.js';
+import { clipboard, inviteFrom } from '../internal/share.js';
 import { canonicalJson } from '../reliability.js';
 import { fail, fromNative, ok } from '../result.js';
 const capabilities = {
@@ -184,12 +184,13 @@ export function createLumioDriver(options = {}) {
                 owner.writes++;
                 owner.lastWriteAt = Date.now();
             }
+            const copy = clipboard(win?.navigator ?? globalThis.navigator, win?.document, options.manualCopy);
             return {
                 describe,
-                community: typeof globalThis.navigator?.clipboard?.writeText === 'function'
+                community: copy
                     ? {
                         copyUrl: async (link) => {
-                            await navigator.clipboard.writeText(link.url);
+                            await copy(link.url);
                             return ok(undefined);
                         },
                     }

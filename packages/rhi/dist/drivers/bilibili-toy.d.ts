@@ -1,4 +1,5 @@
 import { type Driver, type Identity, type DecodeLegacyEnvelope, type Insets, type Orientation, type ShareOptions } from '../contract.js';
+import { type CopyText } from '../internal/share.js';
 interface Rank {
     ranked: boolean;
     rank?: number;
@@ -81,6 +82,7 @@ export interface ToyOptions extends ShareOptions {
     identity?: Identity;
     pagePath?: string;
     accountProbeBoard?: number;
+    manualCopy?: CopyText;
 }
 export declare function createBilibiliToyDriver(options?: ToyOptions): Driver;
 export {};

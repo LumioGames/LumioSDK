@@ -14,7 +14,7 @@ import {
 import { browserRuntime } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { allowsDownload, downloadHandler, type SaveImage } from '../internal/download.js';
-import { inviteFrom } from '../internal/share.js';
+import { clipboard, inviteFrom, type CopyText } from '../internal/share.js';
 import { canonicalJson } from '../reliability.js';
 import { fail, fromNative, ok, type Result } from '../result.js';
 
@@ -49,6 +49,7 @@ export interface LumioOptions {
   readonly inviteParam?: string;
   readonly onMuteChange?: (listener: (muted: boolean) => void) => () => void;
   readonly inviteCode?: () => string | null;
+  readonly manualCopy?: CopyText;
 }
 const capabilities: Partial<Record<Feature, string>> = {
   profile: 'identity.profile',
@@ -228,17 +229,17 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
         owner.writes++;
         owner.lastWriteAt = Date.now();
       }
+      const copy = clipboard(win?.navigator ?? globalThis.navigator, win?.document, options.manualCopy);
       return {
         describe,
-        community:
-          typeof globalThis.navigator?.clipboard?.writeText === 'function'
-            ? {
-                copyUrl: async (link) => {
-                  await navigator.clipboard.writeText(link.url!);
-                  return ok(undefined);
-                },
-              }
-            : undefined,
+        community: copy
+          ? {
+              copyUrl: async (link) => {
+                await copy(link.url!);
+                return ok(undefined);
+              },
+            }
+          : undefined,
         storageKind: browserStorageKind(win),
         onMessage: (fn) => sdk.chat.onMessage(fn),
         handlers: {

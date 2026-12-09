@@ -189,6 +189,23 @@ export function createDouyinDriver(options = {}) {
         return {
             handlers,
             community,
+            resolveCommunity({ entry, actions, hasFeedback, target }) {
+                if (entry === 'feedback') {
+                    return hasFeedback ? { state: 'available', action: 'feedback' } : { state: 'off' };
+                }
+                if (entry === 'group') {
+                    return actions.followAccount
+                        ? { state: 'available', action: 'followAccount' }
+                        : { state: 'off', reason: 'Douyin requires openAwemeUserProfile for community entry' };
+                }
+                if (entry === 'site') {
+                    return { state: 'off', reason: 'Douyin forbids off-platform website diversion' };
+                }
+                if ((entry === 'terms' || entry === 'privacy') && target?.url && actions.copyUrl) {
+                    return { state: 'available', action: 'copyUrl' };
+                }
+                return { state: 'off', reason: 'Douyin restricts off-platform traffic diversion' };
+            },
             describe: (f, q) => f === 'leaderboard.openView' && q && (q.kind !== 'top' || q.period === 'month' || q.cursor)
                 ? { state: 'not_wired' }
                 : undefined,

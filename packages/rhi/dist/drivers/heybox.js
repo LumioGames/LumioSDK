@@ -191,13 +191,40 @@ export function createHeyboxDriver(sdk, options = {}) {
                     await sdk.user.requestFollowAuthor();
                 });
             if (sdk.user.showAppreciation)
-                community.appreciation = () => hb(async () => {
-                    await sdk.user.showAppreciation();
-                });
-            if (sdk.post?.comments?.openEditor)
-                community.openPost = () => hb(async () => {
-                    await sdk.post.comments.openEditor();
-                });
+                community.appreciation = async () => {
+                    const r = await hb(async () => {
+                        await sdk.user.showAppreciation();
+                    });
+                    if (!r.ok && r.code === 'platform.not_wired') {
+                        delete community.appreciation;
+                        ctx.changed();
+                    }
+                    return r;
+                };
+            if (sdk.post?.get || sdk.post?.comments?.openEditor)
+                community.openPost = async () => {
+                    if (sdk.post?.get && sdk.navigation?.openAppPage) {
+                        const post = await hb(() => sdk.post.get());
+                        if (post.ok && post.value?.id !== undefined && String(post.value.id).trim() !== '') {
+                            const nav = await hb(async () => {
+                                await sdk.navigation.openAppPage({ target: 'post_detail', linkId: post.value.id });
+                            });
+                            if (nav.ok || nav.code === 'user.cancel')
+                                return nav;
+                        }
+                    }
+                    if (sdk.post?.comments?.openEditor) {
+                        const ed = await hb(async () => {
+                            await sdk.post.comments.openEditor();
+                        });
+                        if (ed.ok || ed.code === 'user.cancel')
+                            return ed;
+                    }
+                    if (community.followAccount) {
+                        return community.followAccount({ action: 'followAccount' });
+                    }
+                    return fail('platform.not_wired', 'openPost');
+                };
             if (sdk.post?.get)
                 handlers['community.getPost'] = () => hb(() => sdk.post.get());
             return {

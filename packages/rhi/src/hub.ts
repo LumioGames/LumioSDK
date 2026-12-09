@@ -14,8 +14,14 @@ import type {
   Channel,
   ChatListener,
   Clip,
+  CommunityAction,
   CommunityActions,
+  CommunityDecision,
+  CommunityEntryId,
   CommunityLink,
+  CommunityPlacement,
+  CommunityReceipt,
+  CommunityTarget,
   Connection,
   Driver,
   DriverContext,
@@ -29,6 +35,9 @@ import type {
   Session,
   ShareImage,
   ShareLink,
+  SupportAuthorDecision,
+  SupportAuthorOptions,
+  SupportAuthorReceipt,
   UiHints,
   Unsubscribe,
   Value,
@@ -37,7 +46,7 @@ import { RuntimeState } from './internal/runtime-state.js';
 import { EventList } from './internal/events.js';
 import { AccountAchievements } from './internal/achievements.js';
 import { Lifetime } from './internal/lifetime.js';
-import { openCommunity } from './internal/community.js';
+import { openCommunity, resolveCommunityDecision } from './internal/community.js';
 import { SaveCoalescer, SerialQueue, snapshot } from './reliability.js';
 import { fail, mapError, ok, type Failure, type Result } from './result.js';
 
@@ -53,6 +62,7 @@ export interface HubOptions {
   readonly analytics?: AnalyticsTransport;
   readonly community?: CommunityActions;
   readonly communityLinks?: Readonly<Record<string, CommunityLink>>;
+  readonly communityEntries?: Readonly<Record<string, CommunityTarget>>;
   readonly compliance?: Partial<
     Record<'privacy' | 'ageTip' | 'healthTip' | 'feedback', () => MaybePromise<Result<void>>>
   >;
@@ -479,6 +489,10 @@ export class RhiHub implements RhiRuntime {
     return this.#runtime.muted;
   }
   onMuteChange = (fn: (muted: boolean) => void) => this.#runtime.muteChanges.add(fn);
+  get hostMuted() {
+    return this.#runtime.hostMuted;
+  }
+  onHostMuteChange = (fn: (muted: boolean) => void) => this.#runtime.hostMuteChanges.add(fn);
   get locale() {
     return this.#locale;
   }
@@ -641,14 +655,144 @@ export class RhiHub implements RhiRuntime {
     shareImage: (p: ShareImage) => this.#invoke('share.image', p),
     readLaunchInviteCode: () => this.#invoke('share.invite'),
   };
+  #communityActions(): CommunityActions {
+    const live = this.#live;
+    if (!live) return {};
+    const actions: CommunityActions = {
+      ...live.community,
+      ...(!this.driver.nativeCommunityOnly ? this.options.community : undefined),
+    };
+    if (!this.uiHints.allowsPopups) delete actions.openUrl;
+    return actions;
+  }
+  #describeCommunityEntry(
+    entry: CommunityEntryId | string,
+    options?: { readonly placement?: CommunityPlacement; readonly target?: CommunityTarget },
+  ): CommunityDecision {
+    if (this.options.disabled?.includes('community.link')) return { state: 'off' };
+    const live = this.#live;
+    if (!live) {
+      return this.#closed
+        ? { state: 'not_wired', reason: 'Disconnected', code: 'session.disposed' }
+        : { state: 'pending' };
+    }
+    const configuredLink = this.options.communityLinks?.[entry];
+    const target: CommunityTarget | undefined =
+      options?.target ??
+      this.options.communityEntries?.[entry] ??
+      (configuredLink ? { url: configuredLink.url, qrImage: configuredLink.qrImage } : undefined);
+    const hasFeedback = this.#describe('compliance.feedback').state === 'available';
+    return resolveCommunityDecision(
+      {
+        driverId: this.driver.id,
+        entry,
+        placement: options?.placement ?? (entry === 'group' ? 'title' : entry === 'terms' || entry === 'privacy' ? 'legal' : 'menu'),
+        target,
+        actions: this.#communityActions(),
+        uiHints: this.uiHints,
+        hasFeedback,
+        hasDirectHandler: !!live.handlers['community.link'],
+        nativeCommunityOnly: this.driver.nativeCommunityOnly === true,
+      },
+      live.resolveCommunity?.bind(live),
+    );
+  }
   readonly community = {
     getPost: () => this.#invoke('community.getPost'),
     qrCode: () => this.#invoke('community.qrCode'),
+    describeEntry: (
+      entry: CommunityEntryId | string,
+      options?: { readonly placement?: CommunityPlacement; readonly target?: CommunityTarget },
+    ): CommunityDecision => this.#describeCommunityEntry(entry, options),
+    canOpen: (
+      entry: CommunityEntryId | string,
+      options?: { readonly placement?: CommunityPlacement; readonly target?: CommunityTarget },
+    ): boolean => this.#describeCommunityEntry(entry, options).state === 'available',
+    openEntry: async (
+      entry: CommunityEntryId | string,
+      options?: { readonly placement?: CommunityPlacement; readonly target?: CommunityTarget },
+    ): Promise<Result<CommunityReceipt>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      const decision = this.#describeCommunityEntry(entry, options);
+      if (decision.state !== 'available') {
+        return fail(decision.code ?? stateCode[decision.state], decision.reason ?? entry);
+      }
+      if (decision.action === 'feedback') {
+        const r = await this.#invoke('compliance.feedback');
+        return r.ok ? ok({ action: 'feedback' }) : r;
+      }
+      const configuredLink = this.options.communityLinks?.[entry];
+      const target =
+        options?.target ??
+        this.options.communityEntries?.[entry] ??
+        (configuredLink ? { url: configuredLink.url, qrImage: configuredLink.qrImage } : undefined);
+      const link: CommunityLink = {
+        action: decision.action as CommunityAction,
+        ...(target?.url ? { url: target.url } : {}),
+        ...(target?.qrImage ? { qrImage: target.qrImage } : {}),
+      };
+      return this.#invoke('community.link', link);
+    },
     openLink: (entry: CommunityLink | string) => {
-      const link = typeof entry === 'string' ? this.options.communityLinks?.[entry] : entry;
-      return link
-        ? this.#invoke('community.link', link)
-        : Promise.resolve(fail('input.invalid', 'Unknown community entry'));
+      if (typeof entry === 'string') {
+        const configured = this.options.communityLinks?.[entry];
+        if (configured) return this.#invoke('community.link', configured);
+        if (this.options.communityEntries && Object.hasOwn(this.options.communityEntries, entry)) {
+          return this.community.openEntry(entry);
+        }
+        return Promise.resolve(fail('input.invalid', 'Unknown community entry'));
+      }
+      return this.#invoke('community.link', entry);
+    },
+  };
+  readonly support = {
+    describe: (options?: SupportAuthorOptions): SupportAuthorDecision => {
+      const live = this.#live;
+      if (!live) {
+        return this.#closed
+          ? { state: 'not_wired', reason: 'Disconnected', code: 'session.disposed' }
+          : { state: 'pending' };
+      }
+      if (options?.allowAd !== false) {
+        const adCap = this.#describe('ads.rewarded');
+        if (adCap.state === 'available') return { state: 'available', kind: 'rewardedAd' };
+      }
+      if (!this.options.disabled?.includes('community.link')) {
+        const actions = this.#communityActions();
+        if (typeof actions.appreciation === 'function') {
+          return { state: 'available', kind: 'appreciation' };
+        }
+        if (typeof actions.followAccount === 'function') {
+          return { state: 'available', kind: 'followAccount' };
+        }
+      }
+      return { state: 'not_wired', reason: 'No rewarded ad or native author support action available' };
+    },
+    canTrigger: (options?: SupportAuthorOptions): boolean => this.support.describe(options).state === 'available',
+    trigger: async (options?: SupportAuthorOptions): Promise<Result<SupportAuthorReceipt>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      const decision = this.support.describe(options);
+      if (decision.state !== 'available' || !decision.kind) {
+        return fail(decision.code ?? stateCode[decision.state], decision.reason);
+      }
+      if (decision.kind === 'rewardedAd') {
+        const r = await this.#invoke('ads.rewarded', options?.placement);
+        return r.ok ? ok({ kind: 'rewardedAd' }) : r;
+      }
+      if (decision.kind === 'appreciation') {
+        const r = await this.#invoke('community.link', { action: 'appreciation' });
+        if (r.ok) return ok({ kind: 'appreciation' });
+        if (
+          (r.code === 'platform.not_wired' || r.code === 'platform.not_granted') &&
+          typeof this.#communityActions().followAccount === 'function'
+        ) {
+          const fb = await this.#invoke('community.link', { action: 'followAccount' });
+          return fb.ok ? ok({ kind: 'followAccount' }) : fb;
+        }
+        return r;
+      }
+      const r = await this.#invoke('community.link', { action: 'followAccount' });
+      return r.ok ? ok({ kind: 'followAccount' }) : r;
     },
   };
   readonly ads = {

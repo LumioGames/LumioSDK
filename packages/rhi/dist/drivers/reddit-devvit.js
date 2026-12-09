@@ -128,6 +128,26 @@ export function createRedditDevvitDriver(options = {}) {
             return {
                 handlers,
                 storageKind: identity.signedIn ? 'account' : 'memory',
+                resolveCommunity({ entry, target, hasFeedback }) {
+                    if (entry === 'feedback' && hasFeedback) {
+                        return { state: 'available', action: 'feedback' };
+                    }
+                    if (options.navigateTo && target?.url) {
+                        try {
+                            const url = new URL(target.url, 'https://www.reddit.com');
+                            if (['https://www.reddit.com', 'https://reddit.com'].includes(url.origin) &&
+                                /^\/(r|user|comments)\//.test(url.pathname) &&
+                                !url.username &&
+                                !url.password) {
+                                return { state: 'available', action: 'openUrl' };
+                            }
+                        }
+                        catch {
+                            // Fall through to off
+                        }
+                    }
+                    return { state: 'off', reason: 'Reddit Devvit only allows in-Reddit /r/, /user/, or /comments/ links' };
+                },
                 describe(f, q) {
                     if (f === 'leaderboard.query' && q && (q.kind !== 'top' || q.scope === 'friends' || q.cursor))
                         return { state: 'not_wired' };

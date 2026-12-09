@@ -32,6 +32,12 @@ export interface HeyboxSdk {
             openEditor(): Promise<unknown>;
         };
     };
+    navigation?: {
+        openAppPage?(o: {
+            target: 'post_detail';
+            linkId: string | number;
+        }): Promise<unknown>;
+    };
     auth?: {
         login(o: {
             scopes: string[];

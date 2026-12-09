@@ -267,7 +267,7 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
             if (!ns)
                 throw new Error('platform.not_wired');
             const rt = new MiniRuntime(ns, ctx, options);
-            const { handlers, community = {}, describe, gated = [] } = bind(rt);
+            const { handlers, community = {}, resolveCommunity, describe, gated = [] } = bind(rt);
             if (rt.has('requirePrivacyAuthorize'))
                 handlers['compliance.privacy'] ??= async () => {
                     const r = await completed(rt.call('requirePrivacyAuthorize'));
@@ -327,6 +327,7 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
             return {
                 handlers,
                 community,
+                resolveCommunity,
                 storageKind: sync ? 'local' : 'memory',
                 prepare: (f) => (gated.includes(f) && !rt.identity.signedIn ? rt.login() : undefined),
                 describe: (f, q) => describe?.(f, q) ??

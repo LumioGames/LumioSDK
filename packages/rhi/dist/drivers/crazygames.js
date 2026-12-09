@@ -8,6 +8,7 @@ import { fail, mapError, ok } from '../result.js';
 export function createCrazyGamesDriver(options = {}) {
     return {
         id: 'crazygames',
+        nativeCommunityOnly: true,
         privacyForExternalAnalytics: true,
         uiHints: embeddedHints,
         async connect(ctx) {

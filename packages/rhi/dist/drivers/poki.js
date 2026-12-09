@@ -7,6 +7,7 @@ import { fail, ok } from '../result.js';
 export function createPokiDriver(options = {}) {
     return {
         id: 'poki',
+        nativeCommunityOnly: true,
         uiHints: { ...embeddedHints, shellHandlesPrivacy: true },
         externalAnalytics: false,
         async connect(ctx) {

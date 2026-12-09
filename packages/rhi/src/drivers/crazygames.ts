@@ -60,6 +60,7 @@ export interface CrazyGamesOptions extends ShareOptions {
 export function createCrazyGamesDriver(options: CrazyGamesOptions = {}): Driver {
   return {
     id: 'crazygames',
+    nativeCommunityOnly: true,
     privacyForExternalAnalytics: true,
     uiHints: embeddedHints,
     async connect(ctx) {

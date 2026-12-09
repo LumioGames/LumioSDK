@@ -18,6 +18,7 @@ export class RuntimeState {
   readonly blurs = new EventList<[]>();
   readonly interruptions = new EventList<[AudioInterruption]>();
   readonly muteChanges = new EventList<[boolean]>();
+  readonly hostMuteChanges = new EventList<[boolean]>();
   readonly backs = new EventList<[]>();
   #muted = new Set<string>();
   #hidden = new Set<string>();
@@ -26,6 +27,12 @@ export class RuntimeState {
 
   get muted() {
     return this.#muted.size > 0;
+  }
+  get hostMuted() {
+    for (const source of this.#muted) {
+      if (source !== 'blur' && source !== 'visibility' && source !== 'audio') return true;
+    }
+    return false;
   }
   get visible() {
     return this.#hidden.size === 0;
@@ -64,9 +71,11 @@ export class RuntimeState {
   }
   setMuted(value: boolean, source = 'host') {
     const before = this.muted;
+    const beforeHost = this.hostMuted;
     if (value) this.#muted.add(source);
     else this.#muted.delete(source);
     if (this.muted !== before) this.muteChanges.emit(this.muted);
+    if (this.hostMuted !== beforeHost) this.hostMuteChanges.emit(this.hostMuted);
   }
   setVisibility(visible: boolean, source = 'host') {
     const before = this.visible;
@@ -95,6 +104,7 @@ export class RuntimeState {
   }
   reset() {
     const muted = this.muted;
+    const hostMuted = this.hostMuted;
     this.#muted.clear();
     this.#hidden.clear();
     this.#blurred.clear();
@@ -102,5 +112,6 @@ export class RuntimeState {
     this.setFullscreen(false);
     this.setViewport(emptyViewport);
     if (muted) this.muteChanges.emit(false);
+    if (hostMuted) this.hostMuteChanges.emit(false);
   }
 }

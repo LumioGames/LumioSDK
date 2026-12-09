@@ -84,7 +84,12 @@ export function browserRuntime(ctx, options = {}) {
     listen(ctx, win, 'pagehide', () => ctx.setVisibility(false, 'page'));
     listen(ctx, win, 'pageshow', () => ctx.setVisibility(true, 'page'));
     listen(ctx, win, 'blur', () => ctx.setFocus(false, 'window'));
-    listen(ctx, win, 'focus', () => ctx.setFocus(true, 'window'));
+    const regainFocus = () => ctx.setFocus(true, 'window');
+    listen(ctx, win, 'focus', regainFocus);
+    // Embedded iframes calling preventDefault() on pointerdown/touchstart may not receive a window 'focus' event from WebViews.
+    for (const activeEvent of ['pointerdown', 'touchstart', 'mousedown', 'keydown']) {
+        listen(ctx, win, activeEvent, regainFocus);
+    }
     if (options.fullscreen !== false &&
         doc?.fullscreenEnabled &&
         doc.documentElement?.requestFullscreen &&

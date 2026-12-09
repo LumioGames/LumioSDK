@@ -1,4 +1,4 @@
-import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityLink, Driver, Feature, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, UiHints, Unsubscribe } from './contract.js';
+import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
 import { SaveCoalescer } from './reliability.js';
 import { type Failure, type Result } from './result.js';
 export interface HubOptions {
@@ -13,6 +13,7 @@ export interface HubOptions {
     readonly analytics?: AnalyticsTransport;
     readonly community?: CommunityActions;
     readonly communityLinks?: Readonly<Record<string, CommunityLink>>;
+    readonly communityEntries?: Readonly<Record<string, CommunityTarget>>;
     readonly compliance?: Partial<Record<'privacy' | 'ageTip' | 'healthTip' | 'feedback', () => MaybePromise<Result<void>>>>;
     readonly ids?: {
         readonly slots?: Readonly<Record<string, string>>;
@@ -39,6 +40,8 @@ export declare class RhiHub implements RhiRuntime {
     get session(): Session;
     get muted(): boolean;
     onMuteChange: (fn: (muted: boolean) => void) => Unsubscribe;
+    get hostMuted(): boolean;
+    onHostMuteChange: (fn: (muted: boolean) => void) => Unsubscribe;
     get locale(): string;
     get viewport(): {
         readonly metrics: ViewportMetrics;
@@ -130,7 +133,24 @@ export declare class RhiHub implements RhiRuntime {
     readonly community: {
         getPost: () => Promise<Result<unknown>>;
         qrCode: () => Promise<Result<string>>;
-        openLink: (entry: CommunityLink | string) => Promise<Result<import("./contract.js").CommunityReceipt>>;
+        describeEntry: (entry: CommunityEntryId | string, options?: {
+            readonly placement?: CommunityPlacement;
+            readonly target?: CommunityTarget;
+        }) => CommunityDecision;
+        canOpen: (entry: CommunityEntryId | string, options?: {
+            readonly placement?: CommunityPlacement;
+            readonly target?: CommunityTarget;
+        }) => boolean;
+        openEntry: (entry: CommunityEntryId | string, options?: {
+            readonly placement?: CommunityPlacement;
+            readonly target?: CommunityTarget;
+        }) => Promise<Result<CommunityReceipt>>;
+        openLink: (entry: CommunityLink | string) => Promise<Result<CommunityReceipt>>;
+    };
+    readonly support: {
+        describe: (options?: SupportAuthorOptions) => SupportAuthorDecision;
+        canTrigger: (options?: SupportAuthorOptions) => boolean;
+        trigger: (options?: SupportAuthorOptions) => Promise<Result<SupportAuthorReceipt>>;
     };
     readonly ads: {
         rewarded: (placement?: string) => Promise<Result<"rewarded">>;

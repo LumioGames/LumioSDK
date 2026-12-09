@@ -76,6 +76,10 @@ export function composeDrivers(primary: Driver, fallback: Driver): Driver {
             : first.community || second.community
               ? { ...second.community, ...first.community }
               : undefined,
+        resolveCommunity:
+          first.handlers['community.link'] || primary.nativeCommunityOnly || first.resolveCommunity
+            ? first.resolveCommunity
+            : second.resolveCommunity,
         describe(f, query) {
           const cap = first.describe?.(f, query);
           if (cap || owns(f)) return cap;

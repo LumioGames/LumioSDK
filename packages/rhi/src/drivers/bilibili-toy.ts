@@ -1,5 +1,6 @@
 import {
   embeddedHints,
+  type CommunityActions,
   type Driver,
   type Handlers,
   type Identity,
@@ -10,7 +11,7 @@ import {
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
-import { inviteFrom } from '../internal/share.js';
+import { clipboard, inviteFrom, type CopyText } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, mapError, ok, type FailureCode, type Result } from '../result.js';
 
@@ -56,6 +57,7 @@ export interface ToyOptions extends ShareOptions {
   identity?: Identity;
   pagePath?: string;
   accountProbeBoard?: number;
+  manualCopy?: CopyText;
 }
 const errors: Record<string, FailureCode> = {
   '307044': 'rate.limited',
@@ -79,9 +81,11 @@ async function toyCall<T>(call: () => Promise<T>): Promise<Result<T>> {
   }
 }
 export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
+  const win = options.window ?? globalThis.window;
+  const topLevel = !!win && win.top === win;
   return {
     id: 'bilibili-toy',
-    uiHints: embeddedHints,
+    uiHints: { ...embeddedHints, allowsPopups: topLevel },
     async connect(ctx) {
       const sdk: ToySdk | undefined = options.sdk ?? Reflect.get(globalThis, 'toy');
       if (!sdk) throw new Error('platform.not_wired');
@@ -310,15 +314,30 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
               ? ok('saved')
               : fail('platform.error', 'Missing saved path');
         };
+      const copy = clipboard(win?.navigator, win?.document, options.manualCopy);
+      const community: CommunityActions = {};
+      if (supported.has('navigate') && options.authorId) {
+        community.followAccount = () => toyCall(() => sdk.navigate!({ type: 'space', id: options.authorId! }));
+      }
+      if (copy) {
+        community.copyUrl = async (l) => {
+          await copy(l.url!);
+          return ok(undefined);
+        };
+      }
+      if (win?.open && topLevel) {
+        community.openUrl = (l) => {
+          const popup = win.open('about:blank', '_blank');
+          if (!popup) return fail('platform.not_granted', 'Popup blocked');
+          popup.opener = null;
+          popup.location.replace(l.url!);
+          return ok(undefined);
+        };
+      }
       return {
         handlers,
         storageKind: browserStorageKind(win),
-        community:
-          supported.has('navigate') && options.authorId
-            ? {
-                followAccount: () => toyCall(() => sdk.navigate!({ type: 'space', id: options.authorId! })),
-              }
-            : undefined,
+        community: Object.keys(community).length ? community : undefined,
         describe(f, q) {
           if (f === 'leaderboard.query' && q && (q.scope === 'friends' || q.kind === 'around' || q.cursor))
             return { state: 'not_wired' };
