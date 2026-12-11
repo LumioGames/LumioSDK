@@ -321,6 +321,89 @@ test('Bilibili toy checks actual abilities and album receipt, preserves real sto
   };
   assert.equal((await hub.leaderboard.submit('1', 9)).code, 'rate.limited');
 });
+test('Bilibili toy safeArea follows getContainerState, onContainerChange, window resize/orientationchange and cleans up', async (t) => {
+  const listeners = new Map();
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    devicePixelRatio: 3,
+    top: null,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of listeners.get(type) ?? []) fn();
+    },
+  };
+  win.top = win;
+  let state = {
+    viewport: { width: 390, height: 844 },
+    safeArea: { top: 88, right: 0, bottom: 52, left: 0 },
+    orientation: 'portrait',
+    immersive: true,
+  };
+  let getCalls = 0;
+  let containerCb = null;
+  let containerUnsubbed = false;
+  const setModes = [];
+  const sdk = {
+    isSupport: async (k) => ['getContainerState', 'onContainerChange', 'setContainerMode'].includes(k),
+    getContainerState: async () => {
+      getCalls++;
+      return state;
+    },
+    onContainerChange: (cb) => {
+      containerCb = cb;
+      return () => {
+        containerUnsubbed = true;
+      };
+    },
+    setContainerMode: async (req) => {
+      setModes.push(req);
+    },
+  };
+  const hub = await start(t, createBilibiliToyDriver({ sdk, window: win }));
+  assert.deepEqual(hub.viewport.metrics.insets, { top: 88, right: 0, bottom: 52, left: 0 });
+  assert.equal(hub.orientation.current, 'portrait');
+  assert.equal(getCalls, 1);
+
+  let viewportEvents = 0;
+  hub.onViewportChange(() => {
+    viewportEvents++;
+  });
+  containerCb({
+    viewport: { width: 844, height: 390 },
+    safeArea: { top: 24, right: 44, bottom: 21, left: 44 },
+    orientation: 'landscape',
+    immersive: true,
+  });
+  assert.deepEqual(hub.viewport.metrics.insets, { top: 24, right: 44, bottom: 21, left: 44 });
+  assert.equal(hub.orientation.current, 'landscape');
+  assert.equal(viewportEvents, 1);
+
+  state = {
+    viewport: { width: 390, height: 844 },
+    safeArea: { top: 96, right: 0, bottom: 34, left: 0 },
+    orientation: 'portrait',
+    immersive: true,
+  };
+  win.emit('orientationchange');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(getCalls, 2);
+  assert.deepEqual(hub.viewport.metrics.insets, { top: 96, right: 0, bottom: 34, left: 0 });
+
+  await hub.orientation.request('landscape');
+  assert.deepEqual(setModes, [{ orientation: 'landscape', immersive: true }]);
+
+  await hub.dispose();
+  assert.equal(containerUnsubbed, true);
+  assert.equal(listeners.get('resize')?.size ?? 0, 0);
+  assert.equal(listeners.get('orientationchange')?.size ?? 0, 0);
+});
 test('Heybox consent, storage byte budget, scoreboard cursor, auth errors and screenshot semantics', async (t) => {
   let granted = false;
   const rows = new Map();

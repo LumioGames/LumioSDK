@@ -174,19 +174,35 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
           if (typeof off === 'function') ctx.onCleanup(off);
         });
       const handlers: Handlers = { ...runtime, ...browserStorage(win) };
+      const safeInset = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
       const update = (state: Container) => {
+        if (!state || typeof state !== 'object') return;
         containerVersion++;
+        const vp = state.viewport ?? { width: 0, height: 0 };
+        const sa = state.safeArea ?? { top: 0, right: 0, bottom: 0, left: 0 };
+        const width = vp.width > 0 ? vp.width : win?.innerWidth || 0;
+        const height = vp.height > 0 ? vp.height : win?.innerHeight || 0;
         ctx.setViewport(
-          { ...state.viewport, dpr: win?.devicePixelRatio || 1, insets: state.safeArea },
+          {
+            width,
+            height,
+            dpr: win?.devicePixelRatio || 1,
+            insets: {
+              top: safeInset(sa.top),
+              right: safeInset(sa.right),
+              bottom: safeInset(sa.bottom),
+              left: safeInset(sa.left),
+            },
+          },
           state.orientation,
         );
-        ctx.setFullscreen(state.immersive);
+        ctx.setFullscreen(state.immersive === true);
       };
       const refresh = async () => {
         const version = containerVersion;
         if (supported.has('getContainerState')) {
           const state = await sdk.getContainerState!();
-          if (version === containerVersion) update(state);
+          if (version === containerVersion && !ctx.signal.aborted) update(state);
         }
       };
       if (supported.has('onContainerChange'))
@@ -195,13 +211,36 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
           if (typeof off === 'function') ctx.onCleanup(off);
         });
       await toyCall(refresh);
+      // B站 Toy 官方安全区指南（#safe-area）：方向和尺寸变化时，除 onContainerChange 外，
+      // 还需在 resize / orientationchange 后主动重读 getContainerState() 以兼容不推送变化的旧端。
+      if (supported.has('getContainerState') && win?.addEventListener) {
+        let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+        const scheduleRefresh = () => {
+          if (ctx.signal.aborted) return;
+          if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+          refreshTimer = setTimeout(() => {
+            refreshTimer = undefined;
+            if (!ctx.signal.aborted) void toyCall(refresh);
+          }, 80);
+        };
+        win.addEventListener('resize', scheduleRefresh);
+        win.addEventListener('orientationchange', scheduleRefresh);
+        win.visualViewport?.addEventListener?.('resize', scheduleRefresh);
+        ctx.onCleanup(() => {
+          if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+          win.removeEventListener('resize', scheduleRefresh);
+          win.removeEventListener('orientationchange', scheduleRefresh);
+          win.visualViewport?.removeEventListener?.('resize', scheduleRefresh);
+        });
+      }
       if (supported.has('setContainerMode')) {
         const mode = async (value: Parameters<NonNullable<ToySdk['setContainerMode']>>[0]) =>
           toyCall(async () => {
             await sdk.setContainerMode!(value);
             await refresh();
           });
-        handlers['orientation.request'] = (orientation) => mode({ orientation });
+        handlers['orientation.request'] = (orientation) =>
+          mode(orientation === 'landscape' ? { orientation, immersive: true } : { orientation });
         handlers['fullscreen.toggle'] = (immersive) => mode({ immersive });
       }
       if (supported.has('getQrCode'))
