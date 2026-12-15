@@ -848,6 +848,25 @@ test('WeChat timeline/favorites share, showShareImageMenu fallback, RankManager 
   assert.deepEqual(bus.emit('AddToFavorites')[0], { title: '老八煎饼摊', query: 'inv=WX88' });
   assert.deepEqual(msgToFriend, [{ shareMessageToFriendScene: 1 }]);
 
+  // ShareAppMessage / share.link forward default 5:4 imageUrl while ShareTimeline respects timelineImageUrl override
+  const imgBus = events(['ShareAppMessage', 'ShareTimeline']);
+  const imgShares = [];
+  const imgHub = await start(
+    t,
+    createWechatDriver({
+      passiveShare: () => ({ title: '老八煎饼摊', inviteCode: 'IMG1', imageUrl: 'assets/wx-5x4.jpg', timelineImageUrl: '' }),
+      namespace: {
+        ...imgBus.methods,
+        shareAppMessage: (o) => imgShares.push(o),
+      },
+    }),
+  );
+  assert.equal(imgBus.emit('ShareAppMessage')[0].imageUrl, 'assets/wx-5x4.jpg');
+  assert.equal('imageUrl' in imgBus.emit('ShareTimeline')[0], false);
+  await imgHub.share.shareLink({ title: '来摊饼', inviteCode: 'IMG1' });
+  assert.equal(imgShares[0].imageUrl, 'assets/wx-5x4.jpg');
+  imgHub.dispose();
+
   // showShareImageMenu ok / cancel / fallback
   assert.deepEqual(await hub.share.shareImage({ title: '战绩', path: 'wxfile://c.png' }), ok('opened'));
   assert.equal(imageMenus[0].needShowEntrance, true);

@@ -172,6 +172,8 @@ export interface ShareLink {
     readonly text?: string;
     readonly url?: string;
     readonly inviteCode?: string;
+    /** Optional platform share card image URL or local package path (e.g. WeChat 5:4 share card). */
+    readonly imageUrl?: string;
     /** Optional cross-platform launch query parameters (e.g. challenge seed/score/from) forwarded verbatim alongside inviteCode. */
     readonly params?: Readonly<Record<string, string>>;
 }

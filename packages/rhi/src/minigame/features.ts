@@ -19,8 +19,14 @@ export function miniShare(
     return r.ok ? ok('opened' as const) : r;
   };
   return {
-    'share.link': (p) =>
-      invoke({ title: p.title ?? p.text, query: inviteQuery(p.inviteCode, rt.options.inviteParam, p.params) }),
+    'share.link': (p) => {
+      const imageUrl = p.imageUrl ?? rt.options.passiveShare?.()?.imageUrl;
+      return invoke({
+        title: p.title ?? p.text,
+        ...(imageUrl ? { imageUrl } : {}),
+        query: inviteQuery(p.inviteCode, rt.options.inviteParam, p.params),
+      });
+    },
     'share.image': (image) =>
       image.path
         ? invoke({ title: image.title, ...imageArgs(image) })

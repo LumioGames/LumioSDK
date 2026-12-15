@@ -15,17 +15,18 @@ export function createWechatDriver(options = {}) {
             ...interstitialAds(rt),
             ...bannerAds(rt, 'createCustomAd', { adIntervals: 30 }),
         };
-        const passivePayload = () => {
-            const { title, text, inviteCode, imageUrl } = options.passiveShare?.() ?? {};
+        const passivePayload = (square = false) => {
+            const { title, text, inviteCode, imageUrl, timelineImageUrl } = options.passiveShare?.() ?? {};
             const query = inviteQuery(inviteCode, options.inviteParam);
+            const img = square ? (timelineImageUrl === undefined ? imageUrl : timelineImageUrl) : imageUrl;
             return {
                 ...(title ?? text ? { title: title ?? text } : {}),
-                ...(imageUrl ? { imageUrl } : {}),
+                ...(img ? { imageUrl: img } : {}),
                 ...(query ? { query } : {}),
             };
         };
-        rt.on('ShareTimeline', passivePayload);
-        rt.on('AddToFavorites', passivePayload);
+        rt.on('ShareTimeline', () => passivePayload(true));
+        rt.on('AddToFavorites', () => passivePayload(true));
         if (options.messageToFriendScene !== false && rt.has('setMessageToFriendQuery')) {
             try {
                 rt.invoke('setMessageToFriendQuery', { shareMessageToFriendScene: options.messageToFriendScene ?? 1 });

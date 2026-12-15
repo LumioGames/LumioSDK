@@ -23,6 +23,7 @@ export interface MiniOptions {
     readonly encodeAnalytics?: RegionalAnalyticsOptions['encode'];
     readonly passiveShare?: () => ShareLink & {
         imageUrl?: string;
+        timelineImageUrl?: string;
     };
     readonly inviteParam?: string;
     /** Optional host-captured latest launch/show info (prevents missing early onShow events before hub.init()). */
