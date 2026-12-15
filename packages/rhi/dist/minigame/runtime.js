@@ -2,7 +2,8 @@ import { embeddedHints, } from '../contract.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { emptyViewport } from '../internal/runtime-state.js';
 import { createRegionalAnalytics } from '../analytics.js';
-import { inviteQuery, album, inviteFromLaunch } from './share.js';
+import { inviteQuery, album, inviteFromLaunch, launchParamsFrom } from './share.js';
+import { appendQueryToPath } from '../internal/studio.js';
 import { fail, mapError, ok } from '../result.js';
 export const miniErrors = {
     '1004': 'ad.no_fill',
@@ -56,8 +57,12 @@ export class MiniRuntime {
         this.on('AudioInterruptionBegin', () => ctx.audioInterruption('begin'));
         this.on('AudioInterruptionEnd', () => ctx.audioInterruption('end'));
         this.on('LanguageChange', (event) => event?.language ? ctx.setLocale(event.language) : locale());
-        if (this.has('showShareMenu'))
-            void this.call('showShareMenu', { withShareTicket: true });
+        if (this.has('showShareMenu')) {
+            const shareMenuArgs = this.has('onShareTimeline')
+                ? { withShareTicket: true, menus: ['shareAppMessage', 'shareTimeline'] }
+                : { withShareTicket: true };
+            void this.call('showShareMenu', shareMenuArgs);
+        }
         this.on('ShareAppMessage', () => {
             const { title, text, inviteCode, imageUrl } = options.passiveShare?.() ?? {};
             return { title: title ?? text, imageUrl, query: inviteQuery(inviteCode, options.inviteParam) };
@@ -70,6 +75,10 @@ export class MiniRuntime {
         catch {
             return undefined;
         }
+    }
+    currentLaunch() {
+        const ext = this.options.latestLaunch?.();
+        return ext && Object.keys(ext).length > 0 ? { ...this.launch, ...ext } : this.launch;
     }
     updateViewport(resize) {
         const windowInfo = this.read('getWindowInfo');
@@ -176,13 +185,21 @@ export class MiniRuntime {
     }
 }
 const activeButton = new WeakMap();
-export function nativeButton(rt, method, extra = {}) {
+export function nativeButton(rt, method, extra = {}, behavior = {}) {
     activeButton.get(rt)?.();
     return rt.wait((done) => {
         const custom = rt.options.button?.style;
-        const width = Number(custom?.width ?? 160), height = Number(custom?.height ?? 44);
-        const left = Number(custom?.left ?? Math.max(0, (rt.metrics.width - width) / 2));
-        const top = Number(custom?.top ?? Math.max(0, (rt.metrics.height - height) / 2));
+        const anchor = rt.options.button?.anchor ?? 'center';
+        const rawWidth = Number(custom?.width ?? 160);
+        const width = anchor === 'bottom' && rt.metrics.width > 0
+            ? Math.min(rawWidth, Math.max(120, Math.floor(rt.metrics.width - 32)))
+            : rawWidth;
+        const height = Number(custom?.height ?? 44);
+        const left = Number(custom?.left ?? Math.max(0, anchor === 'bottom' ? Math.round((rt.metrics.width - width) / 2) : (rt.metrics.width - width) / 2));
+        const defaultTop = anchor === 'bottom'
+            ? Math.max(Math.round((rt.metrics.insets.top || 0) + 12), Math.round(rt.metrics.height - (rt.metrics.insets.bottom || 0) - height - 20))
+            : Math.max(0, (rt.metrics.height - height) / 2);
+        const top = Number(custom?.top ?? defaultTop);
         const button = rt.invoke(method, {
             type: 'text',
             text: rt.options.button?.text ?? 'Continue',
@@ -190,6 +207,18 @@ export function nativeButton(rt, method, extra = {}) {
             ...extra,
         });
         let closed = false;
+        let destroyed = false;
+        const destroyOnce = () => {
+            if (destroyed)
+                return;
+            destroyed = true;
+            try {
+                button.destroy();
+            }
+            catch {
+                // Ignore destruction errors after host page transitions reclaim native overlays.
+            }
+        };
         const finish = (result) => {
             if (closed)
                 return;
@@ -198,12 +227,47 @@ export function nativeButton(rt, method, extra = {}) {
             rt.ctx.signal.removeEventListener('abort', cancel);
             offHide();
             offTouch();
+            const deferMs = result.ok ? (behavior.deferDestroyMs ?? 0) : 0;
+            if (deferMs > 0) {
+                try {
+                    button.offTap?.(tap);
+                }
+                catch {
+                    // Ignore unbind errors on already-transitioning buttons.
+                }
+                try {
+                    button.hide?.();
+                }
+                catch {
+                    // Ignore hosts that omit hide().
+                }
+                let timer = null;
+                let offAfterHide = () => { };
+                const cleanup = () => {
+                    if (timer !== null) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    offAfterHide();
+                    rt.ctx.signal.removeEventListener('abort', cleanup);
+                    destroyOnce();
+                };
+                offAfterHide = rt.on('Hide', cleanup);
+                rt.ctx.onCleanup(cleanup);
+                timer = setTimeout(cleanup, deferMs);
+                timer.unref?.();
+                done(result);
+                return;
+            }
             try {
                 try {
                     button.offTap?.(tap);
                 }
                 finally {
-                    button.destroy();
+                    if (!destroyed) {
+                        destroyed = true;
+                        button.destroy();
+                    }
                 }
                 done(result);
             }
@@ -234,20 +298,42 @@ export function nativeButton(rt, method, extra = {}) {
 export function profileHandler(rt, button, method = button ? 'createUserInfoButton' : 'getUserInfo', args = {}) {
     if (!rt.has(method))
         return {};
+    const finishProfile = (r) => {
+        if (!r.ok)
+            return r;
+        if (!r.value?.userInfo?.nickName)
+            return fail('platform.not_granted', r.value?.errMsg);
+        const profile = {
+            nickname: r.value.userInfo.nickName,
+            avatarUrl: r.value.userInfo.avatarUrl || null,
+        };
+        rt.setIdentity({ ...rt.identity, profile });
+        return ok(profile);
+    };
     return {
         async profile() {
             const opts = { withCredentials: false, ...args };
-            const r = button ? await nativeButton(rt, method, opts) : await rt.call(method, opts);
-            if (!r.ok)
-                return r;
-            if (!r.value?.userInfo?.nickName)
-                return fail('platform.not_granted', r.value?.errMsg);
-            const profile = {
-                nickname: r.value.userInfo.nickName,
-                avatarUrl: r.value.userInfo.avatarUrl || null,
-            };
-            rt.setIdentity({ ...rt.identity, profile });
-            return ok(profile);
+            if (button) {
+                if (rt.has('requirePrivacyAuthorize')) {
+                    const priv = await rt.call('requirePrivacyAuthorize');
+                    if (!priv.ok) {
+                        const denied = priv.code === 'user.cancel' ||
+                            priv.code === 'platform.not_granted' ||
+                            /deny|denied|disagree|not authorized|refus|拒绝/i.test(priv.detail ?? '');
+                        return denied ? { ...priv, code: 'user.denied_privacy' } : priv;
+                    }
+                }
+                if (rt.has('getSetting') && rt.has('getUserInfo')) {
+                    const setting = await rt.call('getSetting');
+                    if (setting.ok && setting.value?.authSetting?.['scope.userInfo'] === true) {
+                        const info = await rt.call('getUserInfo', opts);
+                        if (info.ok && info.value?.userInfo?.nickName)
+                            return finishProfile(info);
+                    }
+                }
+                return finishProfile(await nativeButton(rt, method, opts));
+            }
+            return finishProfile(await rt.call(method, opts));
         },
     };
 }
@@ -267,7 +353,7 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
             if (!ns)
                 throw new Error('platform.not_wired');
             const rt = new MiniRuntime(ns, ctx, options);
-            const { handlers, community = {}, resolveCommunity, describe, gated = [] } = bind(rt);
+            const { handlers, community = {}, resolveCommunity, studio, describe, gated = [] } = bind(rt);
             if (rt.has('requirePrivacyAuthorize'))
                 handlers['compliance.privacy'] ??= async () => {
                     const r = await completed(rt.call('requirePrivacyAuthorize'));
@@ -304,7 +390,29 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
                 community.showQr = (l) => l.qrImage
                     ? completed(rt.call('previewImage', { urls: [l.qrImage] }))
                     : fail('input.invalid', 'Missing QR image');
-            handlers['share.invite'] ??= () => ok(inviteFromLaunch(rt.cold.query, options.inviteParam));
+            handlers['share.invite'] ??= () => ok(inviteFromLaunch(rt.currentLaunch().query, options.inviteParam) ?? inviteFromLaunch(rt.cold.query, options.inviteParam));
+            handlers['share.launchParams'] ??= () => ok(launchParamsFrom({ ...(rt.cold.query ?? {}), ...(rt.currentLaunch().query ?? {}) }));
+            if (!handlers['studio.openGame'] && rt.has('navigateToMiniProgram')) {
+                handlers['studio.openGame'] = async (req) => {
+                    const appId = req.target.appId?.trim();
+                    if (!appId)
+                        return fail('input.invalid', 'Missing mini-program appId');
+                    const path = req.target.path
+                        ? appendQueryToPath(req.target.path, undefined, options.inviteParam ?? 'inv', req.query)
+                        : undefined;
+                    const extraData = {
+                        ...(req.target.extraData ?? {}),
+                        ...(req.fromGameId ? { fromGame: req.fromGameId } : {}),
+                        ...(req.campaign ? { campaign: req.campaign } : {}),
+                    };
+                    const r = await rt.call('navigateToMiniProgram', {
+                        appId,
+                        ...(path ? { path } : {}),
+                        ...(Object.keys(extraData).length > 0 ? { extraData } : {}),
+                    });
+                    return r.ok ? ok({ gameId: req.gameId, method: 'nativeMiniProgram' }) : r;
+                };
+            }
             if (options.analyticsEndpoint && rt.has('request')) {
                 const transport = createRegionalAnalytics({
                     endpoints: options.analyticsEndpoint,
@@ -328,6 +436,11 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
                 handlers,
                 community,
                 resolveCommunity,
+                studio: studio ?? {
+                    platformKeys: [id],
+                    catalogMode: 'bundled-only',
+                    allowRemoteCatalog: false,
+                },
                 storageKind: sync ? 'local' : 'memory',
                 prepare: (f) => (gated.includes(f) && !rt.identity.signedIn ? rt.login() : undefined),
                 describe: (f, q) => describe?.(f, q) ??

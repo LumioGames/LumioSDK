@@ -640,3 +640,245 @@ test('TapTap archive reads files, keeps old revision conflicts, rejects over 10 
   assert.equal(queryArgs.leaderboardId, 'w');
   assert.equal(hub.describe('leaderboard.query', { ...query, period: 'day' }).state, 'not_wired');
 });
+
+test('WeChat native button bottom anchor and deferred destroy prevent aborting Game Club / Feedback navigation', async (t) => {
+  const bus = events(['Hide', 'TouchStart']);
+  const made = [];
+  const create = (o) => {
+    const b = {
+      opts: o,
+      shown: 0,
+      hidden: 0,
+      destroyed: 0,
+      onTap(fn) {
+        this.tap = fn;
+      },
+      offTap() {},
+      show() {
+        this.shown++;
+      },
+      hide() {
+        this.hidden++;
+      },
+      destroy() {
+        this.destroyed++;
+      },
+    };
+    made.push(b);
+    return b;
+  };
+  const hub = await start(
+    t,
+    createWechatDriver({
+      button: { text: '进游戏圈', anchor: 'bottom', style: { width: 220, height: 44 } },
+      namespace: {
+        ...bus.methods,
+        getWindowInfo: () => ({
+          windowWidth: 393,
+          windowHeight: 852,
+          pixelRatio: 3,
+          safeArea: { top: 59, left: 0, right: 393, bottom: 818 },
+        }),
+        getMenuButtonBoundingClientRect: () => ({ bottom: 94 }),
+        createGameClubButton: create,
+        createFeedbackButton: create,
+      },
+    }),
+  );
+  const p = hub.community.openLink({ action: 'gameClub' });
+  assert.equal(made[0].opts.style.top, 852 - 34 - 44 - 20);
+  assert.equal(made[0].opts.icon, 'green');
+  assert.equal(made[0].shown, 1);
+
+  made[0].tap({});
+  assert.deepEqual(await p, ok({ action: 'gameClub' }));
+  assert.equal(made[0].hidden, 1);
+  assert.equal(made[0].destroyed, 0, 'must not synchronously destroy inside onTap');
+  bus.emit('Hide');
+  assert.equal(made[0].destroyed, 1);
+  bus.emit('Hide');
+  assert.equal(made[0].destroyed, 1, 'must destroy exactly once');
+
+  // Outside touch cancels immediately and destroys synchronously
+  const fb = hub.compliance.feedback();
+  bus.emit('TouchStart', { touches: [{ clientX: 5, clientY: 5 }] });
+  assert.equal((await fb).code, 'user.cancel');
+  assert.equal(made[1].destroyed, 1);
+});
+
+test('WeChat profile checks privacy before UserInfoButton and reads getUserInfo silently when scope.userInfo is granted', async (t) => {
+  let buttons = 0;
+  const deniedHub = await start(
+    t,
+    createWechatDriver({
+      namespace: {
+        createUserInfoButton: () => {
+          buttons++;
+          return { onTap() {}, destroy() {} };
+        },
+        requirePrivacyAuthorize: (o) => o.fail({ errMsg: 'requirePrivacyAuthorize:fail privacy permission is not authorized' }),
+      },
+    }),
+  );
+  assert.equal((await deniedHub.profile.requestProfile()).code, 'user.denied_privacy');
+  assert.equal(buttons, 0);
+
+  const grantedHub = await start(
+    t,
+    createWechatDriver({
+      namespace: {
+        createUserInfoButton: () => {
+          buttons++;
+          return { onTap() {}, destroy() {} };
+        },
+        requirePrivacyAuthorize: (o) => o.success({}),
+        getSetting: (o) => o.success({ authSetting: { 'scope.userInfo': true } }),
+        getUserInfo: (o) => o.success({ userInfo: { nickName: '老街坊', avatarUrl: 'https://wx/a.png' } }),
+      },
+    }),
+  );
+  assert.deepEqual(await grantedHub.profile.requestProfile(), ok({ nickname: '老街坊', avatarUrl: 'https://wx/a.png' }));
+  assert.equal(buttons, 0);
+  assert.equal(grantedHub.availability('profile'), 'available');
+});
+
+test('WeChat open-data probes usable shared canvas, forwards shareTicket, and supports openDataScale 1:1 blit', async (t) => {
+  for (const broken of [() => undefined, () => ({}), () => ({ postMessage() {} }), () => { throw new Error('boom'); }]) {
+    const h = await start(
+      t,
+      createWechatDriver({
+        namespace: {
+          setUserCloudStorage: (o) => o.success({}),
+          getOpenDataContext: broken,
+        },
+      }),
+    );
+    assert.equal(h.availability('leaderboard.openView'), 'not_wired');
+    assert.equal(h.availability('friends.openView'), 'not_wired');
+  }
+
+  const bus = events(['Show']);
+  const messages = [];
+  const canvas = { width: 300, height: 150 };
+  const drawn = [];
+  const hub = await start(
+    t,
+    createWechatDriver({
+      openDataScale: () => ({ scale: 6.55, ox: 0, oy: 282 }),
+      namespace: {
+        ...bus.methods,
+        getLaunchOptionsSync: () => ({ shareTicket: 'st_cold' }),
+        getOpenDataContext: () => ({ canvas, postMessage: (m) => messages.push(m) }),
+      },
+    }),
+  );
+  bus.emit('Show', { shareTicket: 'st_group_hot' });
+  const view = (await hub.leaderboard.openView({ ...query, scope: 'friends' })).value;
+  assert.equal(messages[0].shareTicket, 'st_group_hot');
+  let curT = [6.55, 0, 0, 6.55, 0, 282];
+  const stack = [];
+  const target = {
+    imageSmoothingEnabled: true,
+    save: () => stack.push([...curT]),
+    restore: () => { curT = stack.pop(); },
+    setTransform: (...a) => { curT = a; },
+    drawImage: (...a) => drawn.push({ a, t: [...curT] }),
+  };
+  view.draw(target, { x: 14, y: 40, w: 152, h: 180 });
+  const pw = Math.round(152 * 6.55);
+  const ph = Math.round(180 * 6.55);
+  assert.equal(canvas.width, pw);
+  assert.equal(canvas.height, ph);
+  assert.deepEqual(messages[1], { t: 'resize', w: 152, h: 180, scale: 6.55 });
+  assert.deepEqual(drawn[0], { a: [canvas, 0, 0, pw, ph, Math.round(14 * 6.55), Math.round(40 * 6.55), pw, ph], t: [1, 0, 0, 1, 0, 282] });
+  view.close();
+});
+
+test('WeChat timeline/favorites share, showShareImageMenu fallback, RankManager Arena Challenge and My Mini Programs revisit', async (t) => {
+  const bus = events(['Show', 'ShareAppMessage', 'ShareTimeline', 'AddToFavorites']);
+  const menus = [];
+  const msgToFriend = [];
+  const imageMenus = [];
+  const appShares = [];
+  const rankUpdates = [];
+  const modals = [];
+  let imageMenuMode = 'ok';
+  let challenges = 0;
+  let challengeFail = false;
+  let offChallenge = 0;
+  let added = false;
+
+  const hub = await start(
+    t,
+    createWechatDriver({
+      inviteParam: 'inv',
+      rankScoreKey: 'best_day',
+      passiveShare: () => ({ title: '老八煎饼摊', inviteCode: 'WX88' }),
+      namespace: {
+        ...bus.methods,
+        showShareMenu: (o) => { menus.push(o); o.success?.({}); },
+        setMessageToFriendQuery: (o) => msgToFriend.push(o),
+        shareAppMessage: (o) => appShares.push(o),
+        showShareImageMenu: (o) => {
+          imageMenus.push(o);
+          if (imageMenuMode === 'ok') o.success?.({});
+          else if (imageMenuMode === 'cancel') o.fail?.({ errMsg: 'showShareImageMenu:fail cancel' });
+          else o.fail?.({ errMsg: 'showShareImageMenu:fail unsupported' });
+        },
+        setUserCloudStorage: (o) => o.success?.({}),
+        getRankManager: () => ({
+          update: (o) => { rankUpdates.push({ scoreKey: o.scoreKey, score: o.score }); o.success?.({}); },
+          createChallenge: (o) => {
+            challenges++;
+            if (challengeFail) o.fail?.({ errMsg: 'scoreKey not ready' });
+            else o.success?.({});
+          },
+          onChallengeStart() {},
+          offChallengeStart() { offChallenge++; },
+        }),
+        checkIsAddedToMyMiniProgram: (o) => o.success?.({ added }),
+        showModal: (o) => { modals.push(o); o.success?.({ confirm: true }); },
+      },
+    }),
+  );
+
+  // Timeline & Favorites & MessageToFriend
+  assert.deepEqual(menus[0].menus, ['shareAppMessage', 'shareTimeline']);
+  assert.deepEqual(bus.emit('ShareTimeline')[0], { title: '老八煎饼摊', query: 'inv=WX88' });
+  assert.deepEqual(bus.emit('AddToFavorites')[0], { title: '老八煎饼摊', query: 'inv=WX88' });
+  assert.deepEqual(msgToFriend, [{ shareMessageToFriendScene: 1 }]);
+
+  // showShareImageMenu ok / cancel / fallback
+  assert.deepEqual(await hub.share.shareImage({ title: '战绩', path: 'wxfile://c.png' }), ok('opened'));
+  assert.equal(imageMenus[0].needShowEntrance, true);
+  imageMenuMode = 'cancel';
+  assert.equal((await hub.share.shareImage({ title: '战绩', path: 'wxfile://c.png' })).code, 'user.cancel');
+  imageMenuMode = 'fail';
+  assert.deepEqual(await hub.share.shareImage({ title: '战绩', path: 'wxfile://c.png' }), ok('requested'));
+  assert.equal(appShares.length, 1);
+
+  // RankManager update + createChallenge + fallback
+  assert((await hub.leaderboard.submit('bestDay', 260)).ok);
+  assert.deepEqual(rankUpdates, [{ scoreKey: 'best_day', score: 260 }]);
+  assert.deepEqual(await hub.share.shareLink({ title: '下战书', text: '下战书：一天 26.0 元' }), ok('opened'));
+  assert.equal(challenges, 1);
+  challengeFail = true;
+  assert.deepEqual(await hub.share.shareLink({ title: '下战书', text: '下战书：再来' }), ok('requested'));
+  assert.equal(rankUpdates.length, 2);
+  assert.equal(appShares.length, 2);
+
+  // My Mini Programs revisit
+  assert.deepEqual(await hub.revisit.check(), ok(false));
+  assert((await hub.revisit.open()).ok);
+  assert.equal(modals.length, 1);
+  added = true;
+  bus.emit('Show', { scene: 1104 });
+  assert.deepEqual(await hub.revisit.check(), ok(true));
+  assert((await hub.revisit.open()).ok);
+  assert.equal(modals.length, 1);
+
+  hub.dispose();
+  assert.equal(bus.count('ShareTimeline'), 0);
+  assert.equal(bus.count('AddToFavorites'), 0);
+  assert.equal(offChallenge, 1);
+});

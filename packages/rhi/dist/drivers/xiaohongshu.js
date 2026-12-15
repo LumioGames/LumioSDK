@@ -266,6 +266,12 @@ export function createXiaohongshuDriver(options = {}) {
             return {
                 handlers,
                 community,
+                studio: {
+                    platformKeys: ['xiaohongshu'],
+                    catalogMode: 'bundled-only',
+                    defaultGrowthTasks: ['share_challenge', 'support_author'],
+                    allowRemoteCatalog: false,
+                },
                 storageKind: local ? 'local' : 'unavailable',
                 describe: (f, q) => f === 'leaderboard.query' && q && (q.kind !== 'top' || q.scope === 'friends' || q.cursor)
                     ? { state: 'not_wired' }

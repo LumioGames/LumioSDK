@@ -22,11 +22,12 @@ export interface ToySdk {
         immersive?: boolean;
     }): Promise<void>;
     navigate?(options: {
-        type: 'space';
+        type: 'space' | 'video' | 'toy' | 'opus' | 'topic' | 'search' | 'tribee';
         id: string;
     }): Promise<void>;
     getQrCode?(options: {
         path: string;
+        size?: number;
     }): Promise<{
         url?: string;
         base64?: string;
@@ -34,6 +35,21 @@ export interface ToySdk {
     isSupport(name: string): Promise<boolean>;
     getCloudStorage?(keys: string[]): Promise<Record<string, string>>;
     setCloudStorage?(items: Record<string, string>): Promise<unknown>;
+    getSharedStorage?(storageId: string, keys?: string[]): Promise<Record<string, string>>;
+    setSharedStorage?(storageId: string, items: Record<string, string>): Promise<unknown>;
+    getAuthorProfile?(): Promise<Record<string, unknown>>;
+    getAuthorRelation?(): Promise<Record<string, unknown>>;
+    getAuthorVideos?(options: {
+        videos: string[];
+    }): Promise<Record<string, unknown> | unknown[]>;
+    getAuthorVideoRange?(options?: {
+        start?: number;
+        end?: number;
+    }): Promise<Record<string, unknown> | unknown[]>;
+    getVideoUserActions?(options: {
+        videos?: string[];
+        aids?: number[];
+    }): Promise<Record<string, unknown>>;
     submitScore?(args: {
         board: number;
         score: number;
@@ -76,6 +92,9 @@ export interface ToySdk {
 export interface ToyOptions extends ShareOptions {
     window?: Window;
     authorId?: string;
+    promoBvid?: string | null;
+    sharedStorageId?: string;
+    videoMatchPattern?: RegExp;
     decodeLegacyEnvelope?: DecodeLegacyEnvelope;
     retryDelayMs?: number;
     sdk?: ToySdk;

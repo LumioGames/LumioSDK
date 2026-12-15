@@ -20,7 +20,7 @@ export function miniShare(
   };
   return {
     'share.link': (p) =>
-      invoke({ title: p.title ?? p.text, query: inviteQuery(p.inviteCode, rt.options.inviteParam) }),
+      invoke({ title: p.title ?? p.text, query: inviteQuery(p.inviteCode, rt.options.inviteParam, p.params) }),
     'share.image': (image) =>
       image.path
         ? invoke({ title: image.title, ...imageArgs(image) })
@@ -31,6 +31,26 @@ interface OpenDataContext {
   canvas: { width: number; height: number };
   postMessage(message: object): void;
 }
+interface DrawTarget2D {
+  imageSmoothingEnabled?: boolean;
+  save?(): void;
+  restore?(): void;
+  setTransform?(a: number, b: number, c: number, d: number, e: number, f: number): void;
+  drawImage(...args: unknown[]): void;
+}
+const MAX_SHARED_CANVAS_PX = 2048;
+
+function probeOpenDataContext(rt: MiniRuntime, hasCustomView: boolean): boolean {
+  if (!rt.has('getOpenDataContext')) return false;
+  try {
+    const context = rt.invoke<Partial<OpenDataContext> | null | undefined>('getOpenDataContext');
+    if (!context || typeof context !== 'object') return false;
+    return hasCustomView ? true : Boolean(context.canvas && typeof context.postMessage === 'function');
+  } catch {
+    return false;
+  }
+}
+
 export function openData(rt: MiniRuntime, friends: boolean, withOrder: boolean): Handlers {
   const handlers: Handlers = {};
   if (rt.has('setUserCloudStorage'))
@@ -50,13 +70,22 @@ export function openData(rt: MiniRuntime, friends: boolean, withOrder: boolean):
   const open = rt.options.openDataView;
   let closeCurrent: (() => void) | undefined;
   let generation = 0;
-  if (rt.has('getOpenDataContext')) {
+  if (probeOpenDataContext(rt, Boolean(open))) {
     const show = async (view: BoardQuery | 'friends') => {
-      const context = rt.invoke<OpenDataContext>('getOpenDataContext');
+      let context: Partial<OpenDataContext> | null | undefined;
+      try {
+        context = rt.invoke<Partial<OpenDataContext> | null | undefined>('getOpenDataContext');
+      } catch {
+        return fail('platform.not_wired', 'Open data context unavailable');
+      }
+      const cur = rt.currentLaunch();
+      const rawTicket = cur.shareTicket ?? rt.cold.shareTicket;
+      const shareTicket = typeof rawTicket === 'string' && rawTicket.trim() ? rawTicket.trim() : undefined;
       const active = ++generation;
       closeCurrent?.();
       if (open) {
-        const r = await open(context, view);
+        if (!context || typeof context !== 'object') return fail('platform.not_wired', 'Missing open data context');
+        const r = await open(context, view, { shareTicket });
         if (!r.ok) return r;
         const supplied = r.value;
         if (active !== generation || rt.ctx.signal.aborted) {
@@ -85,7 +114,9 @@ export function openData(rt: MiniRuntime, friends: boolean, withOrder: boolean):
           close,
         } satisfies ViewHandle);
       }
-      if (!context?.canvas || !context.postMessage) return fail('platform.not_wired', 'Missing shared canvas');
+      if (!context?.canvas || typeof context.postMessage !== 'function')
+        return fail('platform.not_wired', 'Missing shared canvas');
+      const odc = context as OpenDataContext;
       const kind =
         view === 'friends'
           ? 'friends.list'
@@ -94,36 +125,91 @@ export function openData(rt: MiniRuntime, friends: boolean, withOrder: boolean):
             : view.scope === 'friends'
               ? 'board.friends'
               : 'board.global';
-      context.postMessage({
+      odc.postMessage({
         t: 'show',
         view,
         kind,
         labels: rt.options.openDataLabels?.() ?? {},
-        w: context.canvas.width,
-        h: context.canvas.height,
+        w: odc.canvas.width,
+        h: odc.canvas.height,
+        ...(shareTicket ? { shareTicket } : {}),
         now: Date.now(),
       });
       let closed = false;
+      let lastW = 0;
+      let lastH = 0;
+      let lastScale = 0;
       const handle: Extract<ViewHandle, { mode: 'canvas' }> = {
         mode: 'canvas',
         draw(target, area) {
           if (closed) return;
-          if (context.canvas.width !== area.w || context.canvas.height !== area.h) {
-            context.canvas.width = area.w;
-            context.canvas.height = area.h;
-            context.postMessage({ t: 'resize', w: area.w, h: area.h });
+          const ctx = target as unknown as DrawTarget2D;
+          const scaled = rt.options.openDataScale?.(target, area);
+          if (scaled && scaled.scale > 1) {
+            let scale = scaled.scale;
+            const maxDim = Math.max(area.w, area.h);
+            if (maxDim > 0 && maxDim * scale > MAX_SHARED_CANVAS_PX) {
+              scale = Math.max(1, MAX_SHARED_CANVAS_PX / maxDim);
+            }
+            const pw = Math.max(1, Math.round(area.w * scale));
+            const ph = Math.max(1, Math.round(area.h * scale));
+            if (
+              area.w !== lastW ||
+              area.h !== lastH ||
+              Math.abs(scale - lastScale) > 1e-4 ||
+              odc.canvas.width !== pw ||
+              odc.canvas.height !== ph
+            ) {
+              lastW = area.w;
+              lastH = area.h;
+              lastScale = scale;
+              odc.canvas.width = pw;
+              odc.canvas.height = ph;
+              odc.postMessage({ t: 'resize', w: area.w, h: area.h, scale });
+            }
+            ctx.imageSmoothingEnabled = false;
+            if (
+              Math.abs(scale - scaled.scale) < 1e-4 &&
+              typeof ctx.save === 'function' &&
+              typeof ctx.setTransform === 'function' &&
+              typeof ctx.restore === 'function'
+            ) {
+              ctx.save();
+              ctx.setTransform(1, 0, 0, 1, scaled.ox ?? 0, scaled.oy ?? 0);
+              ctx.imageSmoothingEnabled = false;
+              ctx.drawImage(
+                odc.canvas,
+                0,
+                0,
+                pw,
+                ph,
+                Math.round(area.x * scale),
+                Math.round(area.y * scale),
+                pw,
+                ph,
+              );
+              ctx.restore();
+            } else {
+              ctx.drawImage(odc.canvas, area.x, area.y, area.w, area.h);
+            }
+            return;
           }
-          target.drawImage(context.canvas, area.x, area.y, area.w, area.h);
+          if (odc.canvas.width !== area.w || odc.canvas.height !== area.h) {
+            odc.canvas.width = area.w;
+            odc.canvas.height = area.h;
+            odc.postMessage({ t: 'resize', w: area.w, h: area.h });
+          }
+          target.drawImage(odc.canvas, area.x, area.y, area.w, area.h);
         },
         page(delta) {
-          if (!closed) context.postMessage({ t: 'page', delta });
+          if (!closed) odc.postMessage({ t: 'page', delta });
         },
         close() {
           if (closed) return;
           closed = true;
           closeCurrent = undefined;
           rt.ctx.signal.removeEventListener('abort', handle.close);
-          context.postMessage({ t: 'hide' });
+          odc.postMessage({ t: 'hide' });
         },
       };
       closeCurrent = handle.close;

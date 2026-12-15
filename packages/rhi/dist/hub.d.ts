@@ -1,6 +1,18 @@
-import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
+import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, GrowthSnapshot, GrowthTaskCheck, GrowthTaskKind, GrowthTaskTrigger, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, StudioCatalog, StudioCatalogMode, StudioDecision, StudioGameCard, StudioJumpReceipt, StudioOpenGameRequest, StudioProfile, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
+import { type StudioFetch } from './internal/studio.js';
 import { SaveCoalescer } from './reliability.js';
 import { type Failure, type Result } from './result.js';
+export interface StudioOptions {
+    readonly currentGameId?: string;
+    readonly catalog?: StudioCatalog;
+    readonly catalogUrl?: string | {
+        readonly cn?: string;
+        readonly global?: string;
+    };
+    readonly catalogMode?: StudioCatalogMode;
+    readonly fetch?: StudioFetch;
+    readonly platformKeys?: readonly string[];
+}
 export interface HubOptions {
     readonly disabled?: readonly Feature[];
     readonly middleware?: readonly Middleware[];
@@ -14,6 +26,7 @@ export interface HubOptions {
     readonly community?: CommunityActions;
     readonly communityLinks?: Readonly<Record<string, CommunityLink>>;
     readonly communityEntries?: Readonly<Record<string, CommunityTarget>>;
+    readonly studio?: StudioOptions;
     readonly compliance?: Partial<Record<'privacy' | 'ageTip' | 'healthTip' | 'feedback', () => MaybePromise<Result<void>>>>;
     readonly ids?: {
         readonly slots?: Readonly<Record<string, string>>;
@@ -129,6 +142,7 @@ export declare class RhiHub implements RhiRuntime {
         shareLink: (p?: ShareLink) => Promise<Result<import("./contract.js").ShareOutcome>>;
         shareImage: (p: ShareImage) => Promise<Result<import("./contract.js").ShareOutcome>>;
         readLaunchInviteCode: () => Promise<Result<string | null>>;
+        readLaunchParams: () => Promise<Result<Readonly<Record<string, string>>>>;
     };
     readonly community: {
         getPost: () => Promise<Result<unknown>>;
@@ -186,6 +200,27 @@ export declare class RhiHub implements RhiRuntime {
         ageTip: () => Promise<Result<void>>;
         healthTip: () => Promise<Result<void>>;
         feedback: () => Promise<Result<void>>;
+    };
+    readonly studio: {
+        describe: () => StudioDecision;
+        listGames: () => readonly StudioGameCard[];
+        getProfile: () => Promise<Result<StudioProfile>>;
+        refreshCatalog: () => Promise<Result<readonly StudioGameCard[]>>;
+        openGame: (gameIdOrReq: string | StudioOpenGameRequest, opts?: {
+            readonly campaign?: string;
+            readonly query?: Readonly<Record<string, string>>;
+        }) => Promise<Result<StudioJumpReceipt>>;
+        openMoreGames: (campaign?: string) => Promise<Result<StudioJumpReceipt>>;
+        markPlayed: (gameId?: string | undefined) => Promise<Result<void>>;
+        hasPlayed: (gameId: string) => Promise<Result<boolean>>;
+    };
+    readonly growth: {
+        defaultTasks: () => readonly GrowthTaskKind[];
+        checkTask: (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => Promise<Result<GrowthTaskCheck>>;
+        triggerTask: (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => Promise<Result<GrowthTaskTrigger>>;
+        snapshot: (kinds?: readonly GrowthTaskKind[], opts?: {
+            readonly force?: boolean;
+        }) => Promise<Result<GrowthSnapshot>>;
     };
     readonly analytics: {
         track: (name: string, props?: AnalyticsEvent["props"]) => Promise<Result<import("./contract.js").Delivery>>;

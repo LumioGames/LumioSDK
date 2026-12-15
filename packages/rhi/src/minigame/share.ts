@@ -1,9 +1,13 @@
 import type { Handlers } from '../contract.js';
+import { buildQueryString, sanitizeLaunchParams } from '../internal/studio.js';
 import { fail, ok } from '../result.js';
 import type { MiniRuntime } from './runtime.js';
 
-export function inviteQuery(code?: string, key = 'inv'): string {
-  return code ? encodeURIComponent(key) + '=' + encodeURIComponent(code).replace(/%20/g, '+') : '';
+export function inviteQuery(code?: string, key = 'inv', params?: Readonly<Record<string, string>>): string {
+  return buildQueryString(code, key, params);
+}
+export function launchParamsFrom(query?: Record<string, string>): Readonly<Record<string, string>> {
+  return sanitizeLaunchParams(query);
 }
 export function inviteFromLaunch(query?: Record<string, string>, key = 'inv'): string | null {
   return query?.[key] || query?.inv || query?.invite || null;

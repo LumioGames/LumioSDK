@@ -198,6 +198,12 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
       return {
         handlers,
         community: Object.keys(community).length ? community : undefined,
+        studio: {
+          platformKeys: ['newgrounds'],
+          catalogMode: 'bundled-only',
+          defaultGrowthTasks: ['community_post'],
+          allowRemoteCatalog: false,
+        },
         storageKind: browserStorageKind(win),
         describe: (f, q) =>
           f === 'leaderboard.query' && q && (q.kind === 'around' || q.cursor)

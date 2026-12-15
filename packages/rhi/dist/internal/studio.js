@@ -1,0 +1,180 @@
+import { isValidHttpUrl } from './community.js';
+const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
+/** Pick a localized string from either a plain string or locale-keyed dictionary. */
+export function pickLocalizedText(value, locale) {
+    if (!value)
+        return '';
+    if (typeof value === 'string')
+        return value;
+    const norm = locale.replace(/_/g, '-');
+    if (value[norm])
+        return value[norm];
+    const lower = norm.toLowerCase();
+    for (const [k, v] of Object.entries(value)) {
+        if (k.replace(/_/g, '-').toLowerCase() === lower && v)
+            return v;
+    }
+    const base = lower.split('-')[0];
+    for (const [k, v] of Object.entries(value)) {
+        if (k.toLowerCase().startsWith(base) && v)
+            return v;
+    }
+    return value['zh-CN'] || value.en || Object.values(value).find(Boolean) || '';
+}
+/** Sanitize query params into safe string key-value pairs (drops blank or malformed keys). */
+export function sanitizeLaunchParams(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object')
+        return out;
+    for (const [k, v] of Object.entries(raw)) {
+        const key = k.trim();
+        if (!SAFE_KEY_RE.test(key))
+            continue;
+        if (typeof v === 'string' && v.trim())
+            out[key] = v.trim().slice(0, 128);
+        else if (typeof v === 'number' && Number.isFinite(v))
+            out[key] = String(v);
+    }
+    return out;
+}
+/** Read all sanitized launch query parameters from a URL query string. */
+export function readSearchParams(search) {
+    if (!search)
+        return {};
+    try {
+        const params = new URLSearchParams(search);
+        const out = {};
+        params.forEach((value, key) => {
+            const k = key.trim();
+            const v = value.trim();
+            if (SAFE_KEY_RE.test(k) && v)
+                out[k] = v.slice(0, 128);
+        });
+        return out;
+    }
+    catch {
+        return {};
+    }
+}
+/** Build a URL query string combining inviteCode and extra params without duplicates. */
+export function buildQueryString(inviteCode, inviteParam = 'inv', params) {
+    const merged = sanitizeLaunchParams(params);
+    if (inviteCode && inviteCode.trim() && !merged[inviteParam]) {
+        merged[inviteParam] = inviteCode.trim();
+    }
+    const pairs = [];
+    for (const [k, v] of Object.entries(merged)) {
+        pairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(v).replace(/%20/g, '+'));
+    }
+    return pairs.join('&');
+}
+/** Append query params to a relative path (e.g. 'index.html'). */
+export function appendQueryToPath(path, inviteCode, inviteParam = 'inv', params) {
+    const query = buildQueryString(inviteCode, inviteParam, params);
+    if (!query)
+        return path;
+    return path + (path.includes('?') ? '&' : '?') + query;
+}
+/** Resolve whether a StudioPlatformTarget has enough fields to jump on a platform. */
+export function hasTargetDestination(target) {
+    return Boolean(target.appId ||
+        target.toyId ||
+        target.slug ||
+        target.gameId ||
+        target.packageName ||
+        target.placeId ||
+        target.postId !== undefined ||
+        isValidHttpUrl(target.url));
+}
+/** Filter and normalize a studio catalog for the active driver's allowed platform keys. */
+export function resolveStudioGames(catalog, options) {
+    if (!catalog || !Array.isArray(catalog.games) || options.platformKeys.length === 0)
+        return [];
+    const cards = [];
+    for (const game of catalog.games) {
+        if (!game || typeof game.id !== 'string' || !game.id.trim() || !game.targets)
+            continue;
+        let matched;
+        for (const key of options.platformKeys) {
+            const candidate = game.targets[key];
+            if (candidate && candidate.live === true) {
+                matched = candidate;
+                break;
+            }
+        }
+        if (!matched)
+            continue;
+        const current = Boolean(options.currentGameId && game.id === options.currentGameId);
+        cards.push({
+            id: game.id,
+            title: pickLocalizedText(game.title, options.locale) || game.id,
+            tagline: pickLocalizedText(game.tagline, options.locale),
+            category: game.category || 'game',
+            coverUrl: typeof game.coverUrl === 'string' && game.coverUrl.trim() ? game.coverUrl.trim() : null,
+            ...(game.badge ? { badge: game.badge } : {}),
+            current,
+            canOpen: !current && options.canJump && hasTargetDestination(matched),
+            target: matched,
+        });
+    }
+    cards.sort((a, b) => Number(b.current) - Number(a.current));
+    return cards;
+}
+/** Validate an untrusted remote studio catalog payload. */
+export function parseRemoteStudioCatalog(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return null;
+    const rec = raw;
+    const studio = rec.studio;
+    if (!studio || typeof studio !== 'object' || typeof studio.name !== 'string' || !studio.name.trim())
+        return null;
+    if (!Array.isArray(rec.games))
+        return null;
+    const games = [];
+    for (const item of rec.games) {
+        if (!item || typeof item !== 'object' || Array.isArray(item))
+            continue;
+        const g = item;
+        if (typeof g.id !== 'string' || !g.id.trim())
+            continue;
+        if (!g.targets || typeof g.targets !== 'object' || Array.isArray(g.targets))
+            continue;
+        if (typeof g.title !== 'string' && (!g.title || typeof g.title !== 'object'))
+            continue;
+        games.push(g);
+    }
+    return {
+        ...(typeof rec.version === 'number' ? { version: rec.version } : {}),
+        studio: {
+            name: studio.name.trim(),
+            avatarUrl: typeof studio.avatarUrl === 'string' ? studio.avatarUrl : null,
+            accountId: typeof studio.accountId === 'string' ? studio.accountId : null,
+            fans: typeof studio.fans === 'number' && Number.isFinite(studio.fans) ? Math.floor(studio.fans) : null,
+            canFollow: typeof studio.canFollow === 'boolean' ? studio.canFollow : undefined,
+        },
+        games,
+    };
+}
+/** Fetch remote studio catalog with bounded timeout; returns null on any network/schema error. */
+export async function fetchRemoteStudioCatalog(url, fetcher, timeoutMs = 3500) {
+    if (!isValidHttpUrl(url))
+        return null;
+    const fn = fetcher ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    if (!fn)
+        return null;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : undefined;
+    try {
+        const res = await fn(url, ctrl ? { signal: ctrl.signal } : undefined);
+        if (!res?.ok)
+            return null;
+        return parseRemoteStudioCatalog(await res.json());
+    }
+    catch {
+        return null;
+    }
+    finally {
+        if (timer !== undefined)
+            clearTimeout(timer);
+    }
+}

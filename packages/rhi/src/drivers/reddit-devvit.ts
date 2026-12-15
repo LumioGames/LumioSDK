@@ -167,6 +167,12 @@ export function createRedditDevvitDriver(options: RedditDevvitOptions = {}): Dri
       return {
         handlers,
         storageKind: identity.signedIn ? 'account' : 'memory',
+        studio: {
+          platformKeys: ['reddit-devvit'],
+          catalogMode: 'bundled-only',
+          defaultGrowthTasks: ['community_post'],
+          allowRemoteCatalog: false,
+        },
         resolveCommunity({ entry, target, hasFeedback }) {
           if (entry === 'feedback' && hasFeedback) {
             return { state: 'available', action: 'feedback' };

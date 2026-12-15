@@ -4,6 +4,8 @@ import { browserRuntime } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { allowsDownload, downloadHandler } from '../internal/download.js';
 import { clipboard, inviteFrom } from '../internal/share.js';
+import { isValidHttpUrl } from '../internal/community.js';
+import { readSearchParams } from '../internal/studio.js';
 import { canonicalJson } from '../reliability.js';
 import { fail, fromNative, ok } from '../result.js';
 const capabilities = {
@@ -197,6 +199,12 @@ export function createLumioDriver(options = {}) {
                     : undefined,
                 storageKind: browserStorageKind(win),
                 onMessage: (fn) => sdk.chat.onMessage(fn),
+                studio: {
+                    platformKeys: ['lumio'],
+                    catalogMode: 'remote-with-fallback',
+                    defaultGrowthTasks: ['community_post', 'share_challenge'],
+                    allowRemoteCatalog: true,
+                },
                 handlers: {
                     ...runtime,
                     ...browserStorage(win),
@@ -355,6 +363,22 @@ export function createLumioDriver(options = {}) {
                     },
                     'share.invite': () => ok(options.inviteCode?.() ??
                         inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam)),
+                    'share.launchParams': () => ok(readSearchParams(win?.location.search)),
+                    'studio.openGame': async (req) => {
+                        const url = req.target.url ?? (req.target.gameId ? `https://lumio.games/games/${encodeURIComponent(req.target.gameId)}` : undefined);
+                        if (!isValidHttpUrl(url))
+                            return fail('input.invalid', 'Missing Lumio game URL');
+                        if (copy) {
+                            try {
+                                await copy(url);
+                                return ok({ gameId: req.gameId, method: 'copyUrl' });
+                            }
+                            catch {
+                                // fall through
+                            }
+                        }
+                        return fail('platform.not_wired', 'No Lumio jump transport');
+                    },
                     async 'compliance.feedback'() {
                         const r = fromNative(await sdk.overlay.open('report'));
                         return r.ok && r.value.opened ? ok(undefined) : r.ok ? fail('platform.error') : r;

@@ -17,7 +17,7 @@ export function createTaptapDriver(options = {}) {
             handlers['share.link'] = async (link) => {
                 const r = await rt.call('showShareboard', {
                     templateId: options.shareTemplateId,
-                    sceneParam: inviteQuery(link.inviteCode, options.inviteParam),
+                    sceneParam: inviteQuery(link.inviteCode, options.inviteParam, link.params),
                 });
                 return r.ok ? ok('opened') : r;
             };
@@ -85,6 +85,12 @@ export function createTaptapDriver(options = {}) {
         }
         return {
             handlers,
+            studio: {
+                platformKeys: ['taptap'],
+                catalogMode: 'bundled-only',
+                defaultGrowthTasks: ['share_challenge', 'support_author'],
+                allowRemoteCatalog: false,
+            },
             gated: ['profile', 'leaderboard.submit', 'leaderboard.query', 'cloudSave.read', 'cloudSave.write'],
             describe: (f, q) => f === 'leaderboard.query' && q && (!boardId(q) || (q.kind === 'around' && q.cursor))
                 ? { state: 'not_wired' }

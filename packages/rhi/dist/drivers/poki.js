@@ -72,7 +72,16 @@ export function createPokiDriver(options = {}) {
             if (sdk.getURLParam)
                 handlers['share.invite'] = () => ok(inviteFrom((k) => sdk.getURLParam(k), options.inviteParam));
             handlers['share.copyLink'] ??= handlers['share.link'];
-            return { handlers, storageKind: browserStorageKind(win) };
+            return {
+                handlers,
+                storageKind: browserStorageKind(win),
+                studio: {
+                    platformKeys: [],
+                    catalogMode: 'bundled-only',
+                    defaultGrowthTasks: ['share_challenge', 'support_author'],
+                    allowRemoteCatalog: false,
+                },
+            };
         },
     };
 }

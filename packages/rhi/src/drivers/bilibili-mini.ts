@@ -18,7 +18,16 @@ export function createBilibiliMiniDriver(options: MiniOptions = {}) {
       };
       if (rt.has('createFeedbackButton'))
         handlers['compliance.feedback'] = () => completed(nativeButton(rt, 'createFeedbackButton'));
-      return { handlers, gated: ['profile', 'leaderboard.submit', 'leaderboard.openView'] };
+      return {
+        handlers,
+        studio: {
+          platformKeys: ['bili-mini', 'bilibili-mini'],
+          catalogMode: 'bundled-only',
+          defaultGrowthTasks: ['revisit', 'shortcut', 'share_challenge', 'support_author'],
+          allowRemoteCatalog: false,
+        },
+        gated: ['profile', 'leaderboard.submit', 'leaderboard.openView'],
+      };
     },
     { privacy: 'required' },
   );

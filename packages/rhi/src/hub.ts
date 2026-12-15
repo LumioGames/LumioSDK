@@ -26,6 +26,11 @@ import type {
   Driver,
   DriverContext,
   Feature,
+  GrowthSnapshot,
+  GrowthTaskCheck,
+  GrowthTaskKind,
+  GrowthTaskState,
+  GrowthTaskTrigger,
   Handler,
   Identity,
   Json,
@@ -35,6 +40,13 @@ import type {
   Session,
   ShareImage,
   ShareLink,
+  StudioCatalog,
+  StudioCatalogMode,
+  StudioDecision,
+  StudioGameCard,
+  StudioJumpReceipt,
+  StudioOpenGameRequest,
+  StudioProfile,
   SupportAuthorDecision,
   SupportAuthorOptions,
   SupportAuthorReceipt,
@@ -47,9 +59,22 @@ import { EventList } from './internal/events.js';
 import { AccountAchievements } from './internal/achievements.js';
 import { Lifetime } from './internal/lifetime.js';
 import { openCommunity, resolveCommunityDecision } from './internal/community.js';
+import {
+  fetchRemoteStudioCatalog,
+  resolveStudioGames,
+  type StudioFetch,
+} from './internal/studio.js';
 import { SaveCoalescer, SerialQueue, snapshot } from './reliability.js';
 import { fail, mapError, ok, type Failure, type Result } from './result.js';
 
+export interface StudioOptions {
+  readonly currentGameId?: string;
+  readonly catalog?: StudioCatalog;
+  readonly catalogUrl?: string | { readonly cn?: string; readonly global?: string };
+  readonly catalogMode?: StudioCatalogMode;
+  readonly fetch?: StudioFetch;
+  readonly platformKeys?: readonly string[];
+}
 export interface HubOptions {
   readonly disabled?: readonly Feature[];
   readonly middleware?: readonly Middleware[];
@@ -63,6 +88,7 @@ export interface HubOptions {
   readonly community?: CommunityActions;
   readonly communityLinks?: Readonly<Record<string, CommunityLink>>;
   readonly communityEntries?: Readonly<Record<string, CommunityTarget>>;
+  readonly studio?: StudioOptions;
   readonly compliance?: Partial<
     Record<'privacy' | 'ageTip' | 'healthTip' | 'feedback', () => MaybePromise<Result<void>>>
   >;
@@ -104,6 +130,9 @@ export class RhiHub implements RhiRuntime {
   #messages = new EventList<Parameters<ChatListener>>();
   #stopChat?: Unsubscribe;
   #runtime = new RuntimeState();
+  #studioCatalog?: StudioCatalog;
+  #studioAuthor?: StudioProfile | null;
+  #studioRefresh?: Promise<Result<readonly StudioGameCard[]>>;
 
   constructor(
     readonly driver: Driver,
@@ -654,6 +683,7 @@ export class RhiHub implements RhiRuntime {
     shareLink: (p: ShareLink = {}) => this.#invoke('share.link', p),
     shareImage: (p: ShareImage) => this.#invoke('share.image', p),
     readLaunchInviteCode: () => this.#invoke('share.invite'),
+    readLaunchParams: () => this.#invoke('share.launchParams'),
   };
   #communityActions(): CommunityActions {
     const live = this.#live;
@@ -826,6 +856,300 @@ export class RhiHub implements RhiRuntime {
     healthTip: () => this.#invoke('compliance.healthTip'),
     feedback: () => this.#invoke('compliance.feedback'),
   };
+  #studioPlatformKeys(): readonly string[] {
+    if (this.options.studio?.platformKeys) return this.options.studio.platformKeys;
+    if (this.#live?.studio) return this.#live.studio.platformKeys;
+    return [this.driver.id];
+  }
+  #activeStudioCatalog(): StudioCatalog | undefined {
+    return this.#studioCatalog ?? this.options.studio?.catalog;
+  }
+  #studioGames(): StudioGameCard[] {
+    return resolveStudioGames(this.#activeStudioCatalog(), {
+      platformKeys: this.#studioPlatformKeys(),
+      currentGameId: this.options.studio?.currentGameId,
+      locale: this.#locale,
+      canJump: this.canUse('studio.openGame'),
+    });
+  }
+  #resolveStudioCatalogUrl(): string | null {
+    const raw = this.options.studio?.catalogUrl;
+    if (!raw) return null;
+    if (typeof raw === 'string') return raw;
+    return (this.options.region === 'cn' ? raw.cn : raw.global) ?? raw.global ?? raw.cn ?? null;
+  }
+  #defaultGrowthTasks(): readonly GrowthTaskKind[] {
+    const declared = this.#live?.studio?.defaultGrowthTasks;
+    if (declared !== undefined) return declared;
+    const out: GrowthTaskKind[] = [];
+    if (this.community.canOpen('group')) out.push('follow_author');
+    if (this.canUse('revisit.open')) out.push('revisit');
+    if (this.canUse('shortcut.add')) out.push('shortcut');
+    if (this.canUse('share.link')) out.push('share_challenge');
+    if (this.support.canTrigger()) out.push('support_author');
+    return out;
+  }
+  readonly studio = {
+    describe: (): StudioDecision => {
+      const live = this.#live;
+      if (!live) {
+        return this.#closed
+          ? { state: 'not_wired', reason: 'Disconnected', code: 'session.disposed' }
+          : { state: 'pending' };
+      }
+      const games = this.#studioGames();
+      const siblingCount = games.filter((g) => !g.current && g.canOpen).length;
+      const hasGrowth = this.#defaultGrowthTasks().length > 0;
+      if (siblingCount === 0 && !hasGrowth) {
+        return { state: 'off', reason: 'No cross-promo games or growth tasks available on this platform' };
+      }
+      return { state: 'available', mode: siblingCount > 0 ? 'hub' : 'gifts-only', siblingCount };
+    },
+    listGames: (): readonly StudioGameCard[] => this.#studioGames(),
+    getProfile: async (): Promise<Result<StudioProfile>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      const base = this.#activeStudioCatalog()?.studio;
+      let liveProfile: StudioProfile | null = this.#studioAuthor ?? null;
+      if (this.canUse('studio.getAuthorProfile')) {
+        const res = await this.#invoke('studio.getAuthorProfile');
+        if (res.ok && res.value) {
+          liveProfile = res.value;
+          this.#studioAuthor = res.value;
+        }
+      }
+      const accountId = liveProfile?.accountId ?? this.#live?.studio?.accountId ?? base?.accountId ?? null;
+      const canFollow = this.community.canOpen('group') || liveProfile?.canFollow === true;
+      return ok({
+        name: liveProfile?.name || base?.name || 'LumioGames',
+        avatarUrl: liveProfile?.avatarUrl ?? base?.avatarUrl ?? null,
+        accountId,
+        fans: liveProfile?.fans ?? base?.fans ?? null,
+        canFollow,
+      });
+    },
+    refreshCatalog: async (): Promise<Result<readonly StudioGameCard[]>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      if (this.#studioRefresh) return this.#studioRefresh;
+      const policy = this.#live?.studio;
+      const mode = this.options.studio?.catalogMode ?? policy?.catalogMode ?? 'bundled-only';
+      const url = this.#resolveStudioCatalogUrl();
+      if (mode !== 'remote-with-fallback' || policy?.allowRemoteCatalog === false || !url) {
+        return ok(this.#studioGames());
+      }
+      this.#studioRefresh = (async () => {
+        const remote = await fetchRemoteStudioCatalog(url, this.options.studio?.fetch);
+        if (remote && !this.#closed) {
+          this.#studioCatalog = remote;
+          this.#changes.emit();
+        }
+        return ok(this.#studioGames());
+      })().finally(() => {
+        this.#studioRefresh = undefined;
+      });
+      return this.#studioRefresh;
+    },
+    openGame: async (
+      gameIdOrReq: string | StudioOpenGameRequest,
+      opts?: { readonly campaign?: string; readonly query?: Readonly<Record<string, string>> },
+    ): Promise<Result<StudioJumpReceipt>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      let req: StudioOpenGameRequest;
+      if (typeof gameIdOrReq === 'string') {
+        const card = this.#studioGames().find((g) => g.id === gameIdOrReq);
+        if (!card || card.current) return fail('input.invalid', 'Unknown or current studio game');
+        if (!card.canOpen) return fail('platform.not_wired', 'Game unavailable on this platform');
+        req = {
+          gameId: card.id,
+          target: card.target,
+          ...(this.options.studio?.currentGameId ? { fromGameId: this.options.studio.currentGameId } : {}),
+          ...(opts?.campaign ? { campaign: opts.campaign } : {}),
+          ...(opts?.query ? { query: opts.query } : {}),
+        };
+      } else {
+        req = {
+          ...gameIdOrReq,
+          ...(gameIdOrReq.fromGameId || !this.options.studio?.currentGameId
+            ? {}
+            : { fromGameId: this.options.studio.currentGameId }),
+        };
+      }
+      const res = await this.#invoke('studio.openGame', req);
+      if (res.ok) {
+        if (this.canUse('analytics.track')) {
+          void this.analytics.track('studio_cross_jump', {
+            from: req.fromGameId ?? 'unknown',
+            to: req.gameId,
+            method: res.value.method,
+          });
+        }
+      }
+      return res;
+    },
+    openMoreGames: async (campaign?: string): Promise<Result<StudioJumpReceipt>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      const requests: StudioOpenGameRequest[] = this.#studioGames()
+        .filter((g) => !g.current && g.canOpen)
+        .map((g) => ({
+          gameId: g.id,
+          target: g.target,
+          ...(this.options.studio?.currentGameId ? { fromGameId: this.options.studio.currentGameId } : {}),
+          ...(campaign ? { campaign } : {}),
+        }));
+      if (requests.length === 0) return fail('platform.not_wired', 'No sibling games available');
+      const res = await this.#invoke('studio.openMoreGames', requests);
+      if (res.ok && this.canUse('analytics.track')) {
+        void this.analytics.track('studio_cross_jump', {
+          from: this.options.studio?.currentGameId ?? 'unknown',
+          to: res.value.gameId,
+          method: res.value.method,
+        });
+      }
+      return res;
+    },
+    markPlayed: async (gameId = this.options.studio?.currentGameId): Promise<Result<void>> => {
+      if (!gameId?.trim()) return fail('input.invalid', 'Missing gameId');
+      const key = `studio_played_${gameId.trim()}`;
+      const value = String(Date.now());
+      if (this.canUse('studio.setSharedFlag')) {
+        const r = await this.#invoke('studio.setSharedFlag', key, value);
+        if (r.ok) return r;
+      }
+      return this.storage.set(key, value);
+    },
+    hasPlayed: async (gameId: string): Promise<Result<boolean>> => {
+      if (!gameId?.trim()) return fail('input.invalid', 'Missing gameId');
+      const key = `studio_played_${gameId.trim()}`;
+      if (this.canUse('studio.getSharedFlag')) {
+        const r = await this.#invoke('studio.getSharedFlag', key);
+        if (r.ok && r.value) return ok(true);
+      }
+      const local = await this.storage.get(key);
+      return local.ok ? ok(Boolean(local.value)) : ok(false);
+    },
+  };
+  readonly growth = {
+    defaultTasks: (): readonly GrowthTaskKind[] => this.#defaultGrowthTasks(),
+    checkTask: async (
+      kind: GrowthTaskKind,
+      meta?: Readonly<Record<string, Json>>,
+    ): Promise<Result<GrowthTaskCheck>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      if (this.canUse('growth.checkTask')) {
+        const r = await this.#invoke('growth.checkTask', kind, meta);
+        if (r.ok) return r;
+        if (r.code !== 'platform.not_wired') return r;
+      }
+      if (kind === 'revisit' && this.canUse('revisit.check')) {
+        const r = await this.revisit.check();
+        return r.ok ? ok({ completed: r.value, verifiable: 'verified', available: true }) : r;
+      }
+      if (kind === 'try_sibling_game') {
+        const targetId = typeof meta?.gameId === 'string' ? meta.gameId : this.#studioGames().find((g) => !g.current && g.canOpen)?.id;
+        if (!targetId) return ok({ completed: false, verifiable: 'verified', available: false });
+        const played = await this.studio.hasPlayed(targetId);
+        return ok({
+          completed: played.ok && played.value,
+          verifiable: this.canUse('studio.getSharedFlag') ? 'verified' : 'client',
+          available: true,
+          meta: { gameId: targetId },
+        });
+      }
+      const available =
+        kind === 'follow_author' || kind === 'community_post'
+          ? this.community.canOpen('group')
+          : kind === 'shortcut'
+            ? this.canUse('shortcut.add')
+            : kind === 'share_challenge'
+              ? this.canUse('share.link') || this.canUse('share.copyLink')
+              : kind === 'record_video'
+                ? this.canUse('recordVideo.start')
+                : kind === 'support_author'
+                  ? this.support.canTrigger()
+                  : false;
+      return ok({ completed: false, verifiable: 'callback', available });
+    },
+    triggerTask: async (
+      kind: GrowthTaskKind,
+      meta?: Readonly<Record<string, Json>>,
+    ): Promise<Result<GrowthTaskTrigger>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      let res: Result<GrowthTaskTrigger>;
+      if (this.canUse('growth.triggerTask')) {
+        const direct = await this.#invoke('growth.triggerTask', kind, meta);
+        if (direct.ok || direct.code !== 'platform.not_wired') {
+          res = direct;
+        } else {
+          res = await this.#fallbackTriggerGrowthTask(kind, meta);
+        }
+      } else {
+        res = await this.#fallbackTriggerGrowthTask(kind, meta);
+      }
+      if (res.ok && res.value.triggered && this.canUse('analytics.track')) {
+        void this.analytics.track('growth_task_trigger', { kind, completed: res.value.completed === true });
+      }
+      return res;
+    },
+    snapshot: async (
+      kinds?: readonly GrowthTaskKind[],
+      opts?: { readonly force?: boolean },
+    ): Promise<Result<GrowthSnapshot>> => {
+      if (!this.#live && this.#starting) await this.#starting;
+      const list = kinds && kinds.length > 0 ? kinds : this.#defaultGrowthTasks();
+      const meta = opts?.force ? { force: true } : undefined;
+      const [authorRes, checks] = await Promise.all([
+        this.studio.getProfile(),
+        Promise.all(
+          list.map(async (kind): Promise<GrowthTaskState> => {
+            const r = await this.growth.checkTask(kind, meta);
+            if (!r.ok) return { kind, available: false, completed: false, verifiable: 'client' };
+            return {
+              kind,
+              available: r.value.available ?? true,
+              completed: r.value.completed,
+              verifiable: r.value.verifiable,
+              ...(r.value.meta ? { meta: r.value.meta } : {}),
+            };
+          }),
+        ),
+      ]);
+      return ok({
+        tasks: checks,
+        author: authorRes.ok ? authorRes.value : null,
+        updatedAt: Date.now(),
+      });
+    },
+  };
+  async #fallbackTriggerGrowthTask(
+    kind: GrowthTaskKind,
+    meta?: Readonly<Record<string, Json>>,
+  ): Promise<Result<GrowthTaskTrigger>> {
+    if (kind === 'follow_author' || kind === 'community_post') {
+      const r = await this.community.openEntry('group', { placement: 'title' });
+      return r.ok ? ok({ triggered: true, completed: kind === 'community_post' }) : r;
+    }
+    if (kind === 'revisit') {
+      const r = await this.revisit.open();
+      if (!r.ok) return r;
+      const chk = this.canUse('revisit.check') ? await this.revisit.check() : ok(false);
+      return ok({ triggered: true, completed: chk.ok && chk.value });
+    }
+    if (kind === 'shortcut') {
+      const r = await this.shortcut.add();
+      return r.ok ? ok({ triggered: true, completed: true }) : r;
+    }
+    if (kind === 'support_author') {
+      const r = await this.support.trigger({ placement: 'growth_gift' });
+      return r.ok ? ok({ triggered: true, completed: true }) : r;
+    }
+    if (kind === 'try_sibling_game') {
+      const targetId =
+        typeof meta?.gameId === 'string' ? meta.gameId : this.#studioGames().find((g) => !g.current && g.canOpen)?.id;
+      if (!targetId) return fail('platform.not_wired', 'No sibling game available');
+      const r = await this.studio.openGame(targetId, { campaign: 'growth_gift' });
+      return r.ok ? ok({ triggered: true, completed: true, meta: { gameId: targetId } }) : r;
+    }
+    return fail('platform.not_wired', kind);
+  }
   readonly analytics = {
     track: (name: string, props?: AnalyticsEvent['props']) => this.#invoke('analytics.track', { name, props }),
     flush: () => this.#invoke('analytics.flush'),

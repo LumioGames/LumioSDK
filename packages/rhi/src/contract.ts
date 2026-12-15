@@ -167,6 +167,8 @@ export interface ShareLink {
   readonly text?: string;
   readonly url?: string;
   readonly inviteCode?: string;
+  /** Optional cross-platform launch query parameters (e.g. challenge seed/score/from) forwarded verbatim alongside inviteCode. */
+  readonly params?: Readonly<Record<string, string>>;
 }
 // A game compiling with an ES-only mini-game library can use paths without DOM declarations.
 type HostInstance<K extends string> = typeof globalThis extends Record<K, { prototype: infer T }> ? T : never;
@@ -261,6 +263,121 @@ export interface AnalyticsEvent {
 export type Delivery = 'submitted' | 'queued' | 'delivered';
 export type AnalyticsTransport = (event: AnalyticsEvent, region?: Region) => MaybePromise<Result<Delivery>>;
 
+export type StudioCatalogMode = 'bundled-only' | 'remote-with-fallback';
+export interface StudioPlatformTarget {
+  readonly live?: boolean;
+  readonly appId?: string;
+  readonly toyId?: string;
+  readonly slug?: string;
+  readonly gameId?: string;
+  readonly packageName?: string;
+  readonly placeId?: string;
+  readonly postId?: string | number;
+  readonly path?: string;
+  readonly url?: string;
+  readonly extraData?: Readonly<Record<string, Json>>;
+}
+export interface StudioProfile {
+  readonly name: string;
+  readonly avatarUrl?: string | null;
+  readonly accountId?: string | null;
+  readonly fans?: number | null;
+  readonly canFollow?: boolean;
+}
+export interface StudioGameEntry {
+  readonly id: string;
+  readonly title: string | Readonly<Record<string, string>>;
+  readonly tagline?: string | Readonly<Record<string, string>>;
+  readonly category?: string;
+  readonly coverUrl?: string | null;
+  readonly badge?: string;
+  readonly targets: Readonly<Record<string, StudioPlatformTarget>>;
+}
+export interface StudioCatalog {
+  readonly version?: number;
+  readonly studio: StudioProfile;
+  readonly games: readonly StudioGameEntry[];
+}
+export interface StudioGameCard {
+  readonly id: string;
+  readonly title: string;
+  readonly tagline: string;
+  readonly category: string;
+  readonly coverUrl: string | null;
+  readonly badge?: string;
+  readonly current: boolean;
+  readonly canOpen: boolean;
+  readonly target: StudioPlatformTarget;
+}
+export interface StudioOpenGameRequest {
+  readonly gameId: string;
+  readonly target: StudioPlatformTarget;
+  readonly fromGameId?: string;
+  readonly campaign?: string;
+  readonly query?: Readonly<Record<string, string>>;
+}
+export type StudioJumpMethod =
+  | 'nativeMiniProgram'
+  | 'moreGamesModal'
+  | 'toyNavigate'
+  | 'appPage'
+  | 'storeUrl'
+  | 'openUrl'
+  | 'copyUrl';
+export interface StudioJumpReceipt {
+  readonly gameId: string;
+  readonly method: StudioJumpMethod;
+}
+export type StudioDecision =
+  | { readonly state: 'available'; readonly mode: 'hub' | 'gifts-only'; readonly siblingCount: number }
+  | { readonly state: 'pending' | 'off' | 'not_wired'; readonly reason?: string; readonly code?: FailureCode };
+export type GrowthTaskKind =
+  | 'follow_author'
+  | 'video_like'
+  | 'video_favorite'
+  | 'video_coin'
+  | 'post_like'
+  | 'post_favorite'
+  | 'try_sibling_game'
+  | 'revisit'
+  | 'shortcut'
+  | 'share_challenge'
+  | 'community_post'
+  | 'record_video'
+  | 'support_author';
+export type GrowthTaskVerification = 'verified' | 'callback' | 'client';
+export interface GrowthTaskCheck {
+  readonly completed: boolean;
+  readonly verifiable: GrowthTaskVerification;
+  readonly available?: boolean;
+  readonly meta?: Readonly<Record<string, Json>>;
+}
+export interface GrowthTaskTrigger {
+  readonly triggered: boolean;
+  readonly completed?: boolean;
+  readonly meta?: Readonly<Record<string, Json>>;
+}
+export interface GrowthTaskState {
+  readonly kind: GrowthTaskKind;
+  readonly available: boolean;
+  readonly completed: boolean;
+  readonly verifiable: GrowthTaskVerification;
+  readonly meta?: Readonly<Record<string, Json>>;
+}
+export interface GrowthSnapshot {
+  readonly tasks: readonly GrowthTaskState[];
+  readonly author: StudioProfile | null;
+  readonly updatedAt: number;
+}
+export interface StudioDriverPolicy {
+  /** Platform keys accepted from StudioGameEntry.targets (empty disables cross-promo cards). */
+  readonly platformKeys: readonly string[];
+  readonly catalogMode?: StudioCatalogMode;
+  readonly defaultGrowthTasks?: readonly GrowthTaskKind[];
+  readonly accountId?: string | null;
+  readonly allowRemoteCatalog?: boolean;
+}
+
 /** Each signature describes the successful payload. Every public asynchronous call wraps it in Result. */
 export interface Operations {
   'storage.get': (key: string) => string | null;
@@ -288,6 +405,14 @@ export interface Operations {
   'share.link': (link: ShareLink) => ShareOutcome;
   'share.image': (image: ShareImage) => ShareOutcome;
   'share.invite': () => string | null;
+  'share.launchParams': () => Readonly<Record<string, string>>;
+  'studio.openGame': (request: StudioOpenGameRequest) => StudioJumpReceipt;
+  'studio.openMoreGames': (games: readonly StudioOpenGameRequest[]) => StudioJumpReceipt;
+  'studio.getAuthorProfile': () => StudioProfile | null;
+  'studio.getSharedFlag': (key: string) => string | null;
+  'studio.setSharedFlag': (key: string, value: string) => void;
+  'growth.checkTask': (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => GrowthTaskCheck;
+  'growth.triggerTask': (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => GrowthTaskTrigger;
   'community.link': (link: CommunityLink) => CommunityReceipt;
   'ads.rewarded': (placement?: string) => 'rewarded';
   'ads.interstitial': (placement?: string) => 'finished';
@@ -353,6 +478,7 @@ export interface Connection {
   onMessage?(listener: ChatListener): Unsubscribe;
   readonly community?: CommunityActions;
   resolveCommunity?(ctx: CommunityPolicyContext): CommunityDecision | undefined;
+  readonly studio?: StudioDriverPolicy;
 }
 export interface Driver {
   readonly id: string;

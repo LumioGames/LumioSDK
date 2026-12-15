@@ -1,7 +1,8 @@
 import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
-import { mapError, ok } from '../result.js';
+import { isValidHttpUrl } from '../internal/community.js';
+import { fail, mapError, ok } from '../result.js';
 const languages = {
     schinese: 'zh-CN',
     tchinese: 'zh-TW',
@@ -109,9 +110,25 @@ export function createSteamDriver(bridge, hints = {}) {
                     const r = result(await bridge.verifyOwnership(id));
                     return r.ok ? ok(r.value.owned) : r;
                 };
+            if (bridge.openUrl) {
+                handlers['studio.openGame'] = async (req) => {
+                    const url = req.target.url ??
+                        (req.target.appId ? `https://store.steampowered.com/app/${encodeURIComponent(req.target.appId)}` : undefined);
+                    if (!isValidHttpUrl(url))
+                        return fail('input.invalid', 'Missing Steam store URL or appId');
+                    const r = result(await bridge.openUrl(url));
+                    return r.ok ? ok({ gameId: req.gameId, method: 'storeUrl' }) : r;
+                };
+            }
             return {
                 handlers,
                 storageKind: bridge.readPreference && bridge.writePreference ? 'local' : 'memory',
+                studio: {
+                    platformKeys: ['steam'],
+                    catalogMode: 'bundled-only',
+                    defaultGrowthTasks: ['community_post'],
+                    allowRemoteCatalog: false,
+                },
                 autoCloud: status.ok && status.cloudApp !== undefined && status.cloudAccount !== undefined
                     ? status.cloudApp && status.cloudAccount
                     : undefined,

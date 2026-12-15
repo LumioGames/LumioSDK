@@ -4,6 +4,7 @@ import { type Result } from '../result.js';
 export interface LaunchInfo {
     scene?: string | number;
     query?: Record<string, string>;
+    shareTicket?: string;
     [key: string]: unknown;
 }
 export interface MiniOptions {
@@ -14,6 +15,7 @@ export interface MiniOptions {
     readonly bannerStyle?: Record<string, number>;
     readonly button?: {
         text?: string;
+        anchor?: 'center' | 'bottom';
         style?: Record<string, string | number>;
     };
     readonly analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
@@ -23,6 +25,8 @@ export interface MiniOptions {
         imageUrl?: string;
     };
     readonly inviteParam?: string;
+    /** Optional host-captured latest launch/show info (prevents missing early onShow events before hub.init()). */
+    readonly latestLaunch?: () => LaunchInfo | undefined;
     readonly recordDurationSeconds?: number;
     readonly resolveLogin?: (response: Readonly<Record<string, unknown>>) => MaybePromise<Identity>;
     /** Game-localized strings for the matching open-data subdomain. */
@@ -33,8 +37,21 @@ export interface MiniOptions {
         value: string;
         order?: number;
     }[];
+    /** Optional physical-pixel scale resolver for crisp 1:1 shared-canvas open-data rendering. */
+    readonly openDataScale?: (target: object, area: {
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+    }) => {
+        readonly scale: number;
+        readonly ox?: number;
+        readonly oy?: number;
+    } | null | undefined;
     /** Implement using the game's open-data subdomain and its canvas protocol. */
-    readonly openDataView?: (context: object, view: BoardQuery | 'friends') => MaybePromise<Result<void | ViewHandle>>;
+    readonly openDataView?: (context: object, view: BoardQuery | 'friends', meta?: {
+        readonly shareTicket?: string;
+    }) => MaybePromise<Result<void | ViewHandle>>;
 }
 export declare const miniErrors: {
     readonly '1004': "ad.no_fill";
@@ -62,6 +79,7 @@ export declare class MiniRuntime {
     loginSuccess?: (reply: Record<string, unknown>) => boolean;
     constructor(ns: object, ctx: DriverContext, options: MiniOptions);
     read<T>(name: string): T | undefined;
+    currentLaunch(): LaunchInfo;
     updateViewport(resize?: {
         windowWidth?: number;
         windowHeight?: number;
@@ -81,12 +99,17 @@ interface UserInfoReply {
     };
     errMsg?: string;
 }
-export declare function nativeButton(rt: MiniRuntime, method: string, extra?: object): Promise<Result<UserInfoReply>>;
+export interface NativeButtonBehavior {
+    /** Hide immediately on tap and defer destroy() until Hide / timeout / disposal so native page routing is not aborted. */
+    readonly deferDestroyMs?: number;
+}
+export declare function nativeButton(rt: MiniRuntime, method: string, extra?: object, behavior?: NativeButtonBehavior): Promise<Result<UserInfoReply>>;
 export declare function profileHandler(rt: MiniRuntime, button: boolean, method?: string, args?: object): Handlers;
 export declare function miniDriver(id: string, namespace: string, options: MiniOptions, bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
     resolveCommunity?: Connection['resolveCommunity'];
+    studio?: Connection['studio'];
     describe?: Connection['describe'];
     gated?: readonly Operation[];
 }, hints?: Partial<UiHints>): Driver;

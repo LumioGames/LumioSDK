@@ -1,5 +1,6 @@
 import type { Handler, ShareLink, ShareOptions } from '../contract.js';
 import { fail, mapError, ok, type Result } from '../result.js';
+import { sanitizeLaunchParams } from './studio.js';
 
 export function inviteFrom(read: (name: string) => string | null | undefined, name = 'inv') {
   return read(name) || read('inv') || read('invite') || null;
@@ -8,6 +9,8 @@ export function publicLink(options: ShareOptions, link: ShareLink): Result<strin
   try {
     const url = new URL(options.publicUrl || link.url || '');
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw Error();
+    const extra = sanitizeLaunchParams(link.params);
+    for (const [k, v] of Object.entries(extra)) url.searchParams.set(k, v);
     if (link.inviteCode) url.searchParams.set(options.inviteParam || 'inv', link.inviteCode);
     return ok(url.href);
   } catch {

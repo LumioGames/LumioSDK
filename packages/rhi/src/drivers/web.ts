@@ -9,6 +9,8 @@ import { browserRuntime } from '../internal/browser-runtime.js';
 import { allowsDownload, downloadHandler, type SaveImage } from '../internal/download.js';
 import { browserStorage, browserStorageKind, localHandlers, memoryStorage } from '../internal/local.js';
 import { clipboard, copyLink, inviteFrom, publicLink, type CopyText } from '../internal/share.js';
+import { isValidHttpUrl } from '../internal/community.js';
+import { readSearchParams } from '../internal/studio.js';
 import { fail, ok } from '../result.js';
 
 export interface WebOptions extends ShareOptions {
@@ -74,6 +76,22 @@ export function createWebDriver(options: WebOptions = {}): Driver {
       const canShare = !!nav?.share && (policy?.allowsFeature('web-share') ?? true);
       handlers['share.invite'] = () =>
         ok(inviteFrom((k) => new URLSearchParams(win?.location?.search).get(k), options.inviteParam));
+      handlers['share.launchParams'] = () => ok(readSearchParams(win?.location?.search));
+      if (community.openUrl || community.copyUrl) {
+        handlers['studio.openGame'] = async (req) => {
+          const rawUrl = req.target.url;
+          if (!isValidHttpUrl(rawUrl)) return fail('input.invalid', 'Missing web game URL');
+          if (community.openUrl) {
+            const r = await community.openUrl({ action: 'openUrl', url: rawUrl });
+            if (r.ok) return ok({ gameId: req.gameId, method: 'openUrl' as const });
+          }
+          if (community.copyUrl) {
+            const r = await community.copyUrl({ action: 'copyUrl', url: rawUrl });
+            return r.ok ? ok({ gameId: req.gameId, method: 'copyUrl' as const }) : r;
+          }
+          return fail('platform.not_wired', 'No URL transport');
+        };
+      }
       if (canShare || copy)
         handlers['share.link'] = async (p) => {
           const url = publicLink(options, p);
@@ -96,7 +114,17 @@ export function createWebDriver(options: WebOptions = {}): Driver {
           return ok('shared');
         };
       if (hints.allowsDownloads) handlers['media.saveImage'] = downloadHandler(win, options.saveImage);
-      return { handlers, community, storageKind: memory ? 'memory' : 'local' };
+      return {
+        handlers,
+        community,
+        studio: {
+          platformKeys: ['web'],
+          catalogMode: 'remote-with-fallback',
+          defaultGrowthTasks: ['community_post', 'share_challenge'],
+          allowRemoteCatalog: true,
+        },
+        storageKind: memory ? 'memory' : 'local',
+      };
     },
   };
 }

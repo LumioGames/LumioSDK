@@ -20,28 +20,59 @@ interface Entry {
     score: number;
     extra?: Record<string, unknown>;
 }
+interface LinkedPostInfo {
+    id?: string | number;
+    title?: string;
+    url?: string;
+    viewer?: {
+        liked?: boolean;
+        favorited?: boolean;
+    } | null;
+}
 export interface HeyboxSdk {
     user: {
         getInfo(): Promise<Info>;
+        getFollowStatus?(): Promise<unknown>;
         requestFollowAuthor?(): Promise<unknown>;
         showAppreciation?(): Promise<unknown>;
     };
     post?: {
-        get?(): Promise<unknown>;
+        get?(): Promise<LinkedPostInfo | undefined>;
+        setLiked?(liked: boolean): Promise<unknown>;
+        setFavorited?(favorited: boolean): Promise<unknown>;
+        onChange?(handler: () => void): (() => void) | Promise<() => void> | void;
         comments?: {
-            openEditor(): Promise<unknown>;
+            openEditor?(options?: unknown): Promise<unknown>;
         };
     };
     navigation?: {
         openAppPage?(o: {
+            target: 'mini_program';
+            miniProgramId: string;
+            extra?: Record<string, string>;
+        } | {
             target: 'post_detail';
             linkId: string | number;
+            commentId?: string | number;
+            rootCommentId?: string | number;
+        } | {
+            target: 'user_detail';
+            userId: string;
+        } | {
+            target: 'game_detail';
+            appId: string | number;
+            gameType: 'pc' | 'console' | 'mobile';
+            hSrc?: string;
         }): Promise<unknown>;
     };
     auth?: {
         login(o: {
             scopes: string[];
         }): Promise<unknown>;
+        getAccountState?(): Promise<{
+            isHeyboxAppLoggedIn?: boolean;
+            accountKey?: string | null;
+        }>;
     };
     share?: {
         copyLink?(o: {
@@ -51,10 +82,31 @@ export interface HeyboxSdk {
             title: string;
             desc: string;
             extra?: Record<string, string>;
+            post?: {
+                topicIds?: number[];
+                topics?: string[];
+            };
         }): Promise<unknown>;
-        screenshot?(): Promise<unknown>;
+        screenshot?(o?: {
+            watermarkTheme?: 'light' | 'dark';
+            saveToAlbum?: boolean;
+            delay?: number;
+            post?: {
+                topicIds?: number[];
+                topics?: string[];
+            };
+        }): Promise<unknown>;
         getExtra?(): unknown;
     };
+    device?: {
+        vibrate?(o?: {
+            type?: 'light' | 'medium' | 'heavy';
+        } | Record<string, unknown>): Promise<unknown>;
+    };
+    on?: (event: string, handler: (...args: unknown[]) => void) => (() => void) | void;
+    reportError?: (error: unknown, options?: {
+        tags?: Readonly<Record<string, string>>;
+    }) => void;
     cloud?: {
         storage?: {
             getStorage(k: string): Promise<string | undefined>;
@@ -103,6 +155,12 @@ export interface HeyboxOptions {
     analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
     analyticsHeaders?: RegionalAnalyticsOptions['headers'];
     encodeAnalytics?: RegionalAnalyticsOptions['encode'];
+    /** Optional Heybox community topics prefilled in share sheet / screenshot share (mobile). */
+    shareTopics?: readonly string[];
+    /** Optional Heybox community board topicIds prefilled in share sheet / screenshot share (mobile). */
+    shareTopicIds?: readonly number[];
+    /** Watermark contrast theme for Heybox 57px brand footer on screenshots ('dark' default). */
+    watermarkTheme?: 'light' | 'dark';
 }
 export declare function createHeyboxDriver(sdk: HeyboxSdk, options?: HeyboxOptions): Driver;
 export {};

@@ -3,6 +3,7 @@ import { browserRuntime } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, inviteFrom } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
+import { appendQueryToPath, readSearchParams } from '../internal/studio.js';
 import { fail, mapError, ok } from '../result.js';
 const errors = {
     '307044': 'rate.limited',
@@ -39,6 +40,13 @@ export function createBilibiliToyDriver(options = {}) {
             const names = [
                 'getCloudStorage',
                 'setCloudStorage',
+                'getSharedStorage',
+                'setSharedStorage',
+                'getAuthorProfile',
+                'getAuthorRelation',
+                'getAuthorVideos',
+                'getAuthorVideoRange',
+                'getVideoUserActions',
                 'getUserProfile',
                 'getRankList',
                 'submitScore',
@@ -270,17 +278,234 @@ export function createBilibiliToyDriver(options = {}) {
                 };
             if (supported.has('share'))
                 handlers['share.link'] = async (p) => {
-                    const path = options.pagePath ?? 'index.html';
-                    const query = p.inviteCode
-                        ? (path.includes('?') ? '&' : '?') +
-                            encodeURIComponent(options.inviteParam ?? 'inv') +
-                            '=' +
-                            encodeURIComponent(p.inviteCode)
-                        : '';
-                    const r = await toyCall(() => sdk.share({ path: path + query }));
+                    const path = appendQueryToPath(options.pagePath ?? 'index.html', p.inviteCode, options.inviteParam ?? 'inv', p.params);
+                    const r = await toyCall(() => sdk.share({ path }));
                     return r.ok ? ok('opened') : r;
                 };
             handlers['share.invite'] = () => ok(inviteFrom((k) => new URLSearchParams(win?.location.search).get(k), options.inviteParam));
+            handlers['share.launchParams'] = () => ok(readSearchParams(win?.location.search));
+            // Studio cross-promo & author growth APIs
+            const sharedId = options.sharedStorageId ?? 'lumio_studio_v1';
+            if (supported.has('navigate')) {
+                handlers['studio.openGame'] = async (req) => {
+                    const id = (req.target.toyId || req.target.slug || '').trim();
+                    if (!id)
+                        return fail('input.invalid', 'Missing Toy ID or slug');
+                    const r = await toyCall(() => sdk.navigate({ type: 'toy', id }));
+                    return r.ok ? ok({ gameId: req.gameId, method: 'toyNavigate' }) : r;
+                };
+            }
+            if (supported.has('getSharedStorage')) {
+                handlers['studio.getSharedFlag'] = async (key) => {
+                    const r = await toyCall(() => sdk.getSharedStorage(sharedId, [key]));
+                    return r.ok ? ok(typeof r.value?.[key] === 'string' ? r.value[key] : null) : r;
+                };
+            }
+            if (supported.has('setSharedStorage')) {
+                handlers['studio.setSharedFlag'] = async (key, value) => {
+                    const r = await toyCall(() => sdk.setSharedStorage(sharedId, { [key]: value }));
+                    return r.ok ? ok(undefined) : r;
+                };
+            }
+            if (supported.has('getAuthorProfile')) {
+                handlers['studio.getAuthorProfile'] = async () => {
+                    const r = await toyCall(() => sdk.getAuthorProfile());
+                    if (!r.ok)
+                        return r;
+                    const rec = r.value;
+                    const nameRaw = rec?.name ?? rec?.nickname ?? rec?.uname;
+                    const avatarRaw = rec?.face ?? rec?.avatar;
+                    const fansRaw = rec?.fans ?? rec?.follower ?? rec?.followers ?? rec?.fansCount;
+                    const profile = {
+                        name: typeof nameRaw === 'string' && nameRaw.trim() ? nameRaw.trim() : 'LumioGames',
+                        avatarUrl: typeof avatarRaw === 'string' && avatarRaw.trim() ? avatarRaw.trim() : null,
+                        accountId: options.authorId ?? null,
+                        fans: typeof fansRaw === 'number' && Number.isFinite(fansRaw) && fansRaw >= 0 ? Math.floor(fansRaw) : null,
+                        canFollow: supported.has('navigate') && Boolean(options.authorId),
+                    };
+                    return ok(profile);
+                };
+            }
+            let cachedVideo;
+            let cachedVideoAt = 0;
+            const parseVideoItem = (data, preferred) => {
+                const list = Array.isArray(data)
+                    ? data
+                    : data && typeof data === 'object'
+                        ? (data.items ??
+                            data.videos ??
+                            data.list)
+                        : null;
+                if (!Array.isArray(list) || list.length === 0)
+                    return null;
+                const parsed = [];
+                for (const raw of list) {
+                    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+                        continue;
+                    const item = raw;
+                    const bvRaw = item.bvid ?? item.bvId ?? item.bv ?? item.id;
+                    const bvid = typeof bvRaw === 'string' && /^BV[0-9A-Za-z]+$/.test(bvRaw.trim()) ? bvRaw.trim() : '';
+                    if (!bvid)
+                        continue;
+                    parsed.push({ bvid, title: typeof item.title === 'string' ? item.title.trim() : '' });
+                }
+                if (parsed.length === 0)
+                    return null;
+                if (preferred) {
+                    const exact = parsed.find((v) => v.bvid === preferred);
+                    if (exact)
+                        return exact;
+                }
+                if (options.videoMatchPattern) {
+                    const matched = parsed.find((v) => options.videoMatchPattern.test(v.title));
+                    if (matched)
+                        return matched;
+                }
+                return parsed[0];
+            };
+            const resolveFeaturedVideo = async (force = false) => {
+                if (!force && cachedVideo !== undefined && Date.now() - cachedVideoAt < 60000)
+                    return cachedVideo;
+                const pinned = options.promoBvid?.trim() ?? '';
+                if (pinned && /^BV[0-9A-Za-z]+$/.test(pinned)) {
+                    if (supported.has('getAuthorVideos')) {
+                        const r = await toyCall(() => sdk.getAuthorVideos({ videos: [pinned] }));
+                        const found = r.ok ? parseVideoItem(r.value, pinned) : null;
+                        cachedVideo = found ?? { bvid: pinned, title: '' };
+                    }
+                    else {
+                        cachedVideo = { bvid: pinned, title: '' };
+                    }
+                    cachedVideoAt = Date.now();
+                    return cachedVideo;
+                }
+                if (supported.has('getAuthorVideoRange')) {
+                    const end = Math.max(2, Math.floor(Date.now() / 1000));
+                    const start = Math.max(1, end - 180 * 24 * 60 * 60);
+                    const r = await toyCall(() => sdk.getAuthorVideoRange({ start, end }));
+                    cachedVideo = r.ok ? parseVideoItem(r.value, null) : null;
+                    cachedVideoAt = Date.now();
+                    return cachedVideo;
+                }
+                cachedVideo = null;
+                cachedVideoAt = Date.now();
+                return null;
+            };
+            const parseFollow = (data) => {
+                if (!data || typeof data !== 'object' || Array.isArray(data))
+                    return false;
+                const rec = data;
+                for (const key of ['isFollowing', 'is_following', 'following', 'followed', 'is_follow']) {
+                    if (typeof rec[key] === 'boolean')
+                        return rec[key];
+                }
+                const rel = typeof rec.relation === 'number' ? rec.relation : typeof rec.attribute === 'number' ? rec.attribute : null;
+                return rel === 1 || rel === 2 || rel === 6;
+            };
+            const parseVideoFlags = (data) => {
+                if (!data || typeof data !== 'object' || Array.isArray(data))
+                    return { liked: false, favorited: false, coined: false, ok: false };
+                const rec = data;
+                const items = Array.isArray(rec.items) ? rec.items : Array.isArray(rec.list) ? rec.list : [rec];
+                let liked = false;
+                let favorited = false;
+                let coined = false;
+                let saw = false;
+                const flag = (obj, keys) => {
+                    for (const k of keys) {
+                        const v = obj[k];
+                        if (typeof v === 'boolean')
+                            return v;
+                        if (typeof v === 'number' && Number.isFinite(v))
+                            return v > 0;
+                    }
+                    return null;
+                };
+                for (const raw of items) {
+                    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+                        continue;
+                    const item = raw;
+                    const l = flag(item, ['liked', 'like', 'isLiked', 'is_liked', 'hasLike', 'has_like']);
+                    const c = flag(item, ['coined', 'coin', 'coins', 'isCoined', 'is_coined', 'hasCoin', 'has_coin']);
+                    const f = flag(item, ['favorited', 'fav', 'favorite', 'favored', 'collected', 'isFavorited', 'is_favorited', 'hasFav', 'has_fav']);
+                    if (l !== null) {
+                        saw = true;
+                        if (l)
+                            liked = true;
+                    }
+                    if (c !== null) {
+                        saw = true;
+                        if (c)
+                            coined = true;
+                    }
+                    if (f !== null) {
+                        saw = true;
+                        if (f)
+                            favorited = true;
+                    }
+                }
+                return { liked, favorited, coined, ok: saw };
+            };
+            const VIDEO_TASKS = new Set(['video_like', 'video_favorite', 'video_coin']);
+            let actionsCache = null;
+            handlers['growth.checkTask'] = async (kind, meta) => {
+                if (kind === 'follow_author') {
+                    if (!supported.has('getAuthorRelation')) {
+                        return ok({ completed: false, verifiable: 'callback', available: supported.has('navigate') && Boolean(options.authorId) });
+                    }
+                    const r = await toyCall(() => sdk.getAuthorRelation());
+                    return ok({
+                        completed: r.ok && parseFollow(r.value),
+                        verifiable: 'verified',
+                        available: supported.has('navigate') && Boolean(options.authorId),
+                    });
+                }
+                if (VIDEO_TASKS.has(kind)) {
+                    const force = meta?.force === true;
+                    const video = await resolveFeaturedVideo(force);
+                    const navAvail = supported.has('navigate') && (Boolean(video?.bvid) || Boolean(options.authorId));
+                    const videoMeta = video ? { bvid: video.bvid, title: video.title } : undefined;
+                    if (!video?.bvid || !supported.has('getVideoUserActions')) {
+                        return ok({ completed: false, verifiable: 'verified', available: navAvail, ...(videoMeta ? { meta: videoMeta } : {}) });
+                    }
+                    if (force || !actionsCache || actionsCache.bvid !== video.bvid || Date.now() - actionsCache.at > 1500) {
+                        const r = await toyCall(() => sdk.getVideoUserActions({ videos: [video.bvid] }));
+                        actionsCache = { bvid: video.bvid, at: Date.now(), flags: r.ok ? parseVideoFlags(r.value) : { liked: false, favorited: false, coined: false, ok: false } };
+                    }
+                    const f = actionsCache.flags;
+                    const completed = kind === 'video_like' ? f.liked : kind === 'video_favorite' ? f.favorited : f.coined;
+                    return ok({
+                        completed,
+                        verifiable: f.ok ? 'verified' : 'callback',
+                        available: navAvail,
+                        ...(videoMeta ? { meta: videoMeta } : {}),
+                    });
+                }
+                return fail('platform.not_wired', kind);
+            };
+            handlers['growth.triggerTask'] = async (kind) => {
+                if (kind === 'follow_author') {
+                    if (!supported.has('navigate') || !options.authorId)
+                        return fail('platform.not_wired', 'navigate');
+                    const r = await toyCall(() => sdk.navigate({ type: 'space', id: options.authorId }));
+                    return r.ok ? ok({ triggered: true, completed: false }) : r;
+                }
+                if (VIDEO_TASKS.has(kind)) {
+                    if (!supported.has('navigate'))
+                        return fail('platform.not_wired', 'navigate');
+                    const video = await resolveFeaturedVideo(true);
+                    if (video?.bvid) {
+                        const r = await toyCall(() => sdk.navigate({ type: 'video', id: video.bvid }));
+                        return r.ok ? ok({ triggered: true, completed: false, meta: { bvid: video.bvid, title: video.title } }) : r;
+                    }
+                    if (options.authorId) {
+                        const r = await toyCall(() => sdk.navigate({ type: 'space', id: options.authorId }));
+                        return r.ok ? ok({ triggered: true, completed: false }) : r;
+                    }
+                    return fail('platform.not_wired', 'No video or authorId');
+                }
+                return fail('platform.not_wired', kind);
+            };
             if (supported.has('sharePicture'))
                 handlers['share.image'] = async (image) => {
                     if (!image.dataUrl && !image.path)
@@ -327,6 +552,13 @@ export function createBilibiliToyDriver(options = {}) {
                 handlers,
                 storageKind: browserStorageKind(win),
                 community: Object.keys(community).length ? community : undefined,
+                studio: {
+                    platformKeys: ['bili-toy', 'bilibili-toy'],
+                    catalogMode: 'remote-with-fallback',
+                    defaultGrowthTasks: ['follow_author', 'video_like', 'video_favorite', 'video_coin'],
+                    accountId: options.authorId ?? null,
+                    allowRemoteCatalog: true,
+                },
                 describe(f, q) {
                     if (f === 'leaderboard.query' && q && (q.scope === 'friends' || q.kind === 'around' || q.cursor))
                         return { state: 'not_wired' };

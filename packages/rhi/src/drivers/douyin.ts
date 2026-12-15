@@ -219,9 +219,28 @@ export function createDouyinDriver(options: DouyinOptions = {}) {
             { minMs: 3000, minSeconds: 3, maxSeconds: 300 },
           ),
         );
+      if (rt.has('showMoreGamesModal')) {
+        handlers['studio.openMoreGames'] = async (games) => {
+          const appLaunchOptions = games
+            .map((g) => ({
+              appId: g.target.appId?.trim() ?? '',
+              ...(g.target.path ? { query: g.target.path } : {}),
+            }))
+            .filter((item) => item.appId.length > 0);
+          if (appLaunchOptions.length === 0) return fail('input.invalid', 'Missing Douyin mini-program appId');
+          const r = await rt.call('showMoreGamesModal', { appLaunchOptions });
+          return r.ok ? ok({ gameId: games[0]!.gameId, method: 'moreGamesModal' as const }) : r;
+        };
+      }
       return {
         handlers,
         community,
+        studio: {
+          platformKeys: ['douyin'],
+          catalogMode: 'bundled-only',
+          defaultGrowthTasks: ['follow_author', 'revisit', 'shortcut', 'record_video'],
+          allowRemoteCatalog: false,
+        },
         resolveCommunity({ entry, actions, hasFeedback, target }) {
           if (entry === 'feedback') {
             return hasFeedback ? { state: 'available', action: 'feedback' } : { state: 'off' };

@@ -20,6 +20,8 @@ import { browserRuntime, listen } from '../internal/browser-runtime.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { mobileAds, type AdMobPlugin, type AdUnits, type PluginListener } from '../internal/mobile-ads.js';
 import { publicLink } from '../internal/share.js';
+import { isValidHttpUrl } from '../internal/community.js';
+import { readSearchParams } from '../internal/studio.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, ok } from '../result.js';
 export type { AdMobPlugin } from '../internal/mobile-ads.js';
@@ -281,9 +283,30 @@ export function createCapacitorMobileDriver(options: CapacitorMobileOptions = {}
           handlers,
           await mobileAds(ctx, p.AdMob, options.adUnits ?? {}, platform === 'ios' && !!options.requestTracking),
         );
+      handlers['share.launchParams'] = () => ok(readSearchParams(win?.location?.search));
+      if (p.Browser) {
+        handlers['studio.openGame'] = async (req) => {
+          const url =
+            req.target.url ??
+            (platform === 'ios' && req.target.appId
+              ? `https://apps.apple.com/app/id${encodeURIComponent(req.target.appId)}`
+              : platform === 'android' && req.target.packageName
+                ? `https://play.google.com/store/apps/details?id=${encodeURIComponent(req.target.packageName)}`
+                : undefined);
+          if (!isValidHttpUrl(url)) return fail('input.invalid', 'Missing store URL or app ID');
+          await p.Browser!.open({ url });
+          return ok({ gameId: req.gameId, method: 'storeUrl' as const });
+        };
+      }
       return {
         handlers,
         storageKind: prefs ? 'local' : 'memory',
+        studio: {
+          platformKeys: [platform],
+          catalogMode: 'bundled-only',
+          defaultGrowthTasks: ['share_challenge', 'support_author'],
+          allowRemoteCatalog: false,
+        },
         community: p.Browser
           ? {
               openUrl: async (l) => {

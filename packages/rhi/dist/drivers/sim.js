@@ -7,6 +7,8 @@ export function createSimDriver(options = {}) {
     const players = new Map();
     const boards = new Map();
     const chat = new Map();
+    const sharedFlags = new Map();
+    const completedTasks = new Set(options.completedTasks ?? []);
     const listeners = new Set();
     const contexts = new Set();
     let identity = {
@@ -122,6 +124,25 @@ export function createSimDriver(options = {}) {
                 'share.link': () => ok('opened'),
                 'share.image': () => ok('opened'),
                 'share.invite': () => ok(options.inviteCode ?? null),
+                'share.launchParams': () => ok({ ...(options.launchParams ?? {}) }),
+                'studio.openGame': (req) => {
+                    sharedFlags.set(`studio_played_${req.gameId}`, String(Date.now()));
+                    return ok({ gameId: req.gameId, method: 'openUrl' });
+                },
+                'studio.openMoreGames': (games) => games.length > 0
+                    ? ok({ gameId: games[0].gameId, method: 'moreGamesModal' })
+                    : fail('input.invalid', 'Empty game list'),
+                'studio.getAuthorProfile': () => ok({ name: 'LumioGames', accountId: '354315184', fans: 196, canFollow: true }),
+                'studio.getSharedFlag': (key) => ok(sharedFlags.get(key) ?? null),
+                'studio.setSharedFlag': (key, value) => {
+                    sharedFlags.set(key, value);
+                    return ok(undefined);
+                },
+                'growth.checkTask': (kind) => ok({ completed: completedTasks.has(kind), verifiable: 'verified', available: true }),
+                'growth.triggerTask': (kind) => {
+                    completedTasks.add(kind);
+                    return ok({ triggered: true, completed: true });
+                },
                 'community.link': (l) => ok({ action: l.action }),
                 'ads.rewarded': () => ok('rewarded'),
                 'ads.interstitial': () => ok('finished'),
@@ -168,6 +189,13 @@ export function createSimDriver(options = {}) {
             return {
                 handlers,
                 storageKind: 'memory',
+                studio: {
+                    platformKeys: ['sim', 'dev', 'bili-toy', 'web'],
+                    catalogMode: 'bundled-only',
+                    defaultGrowthTasks: ['follow_author', 'video_like', 'video_favorite', 'video_coin'],
+                    accountId: '354315184',
+                    allowRemoteCatalog: false,
+                },
                 resolveCommunity({ entry, target, hasFeedback }) {
                     if (entry === 'feedback' && hasFeedback)
                         return { state: 'available', action: 'feedback' };

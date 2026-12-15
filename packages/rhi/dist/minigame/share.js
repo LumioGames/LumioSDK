@@ -1,6 +1,10 @@
+import { buildQueryString, sanitizeLaunchParams } from '../internal/studio.js';
 import { fail, ok } from '../result.js';
-export function inviteQuery(code, key = 'inv') {
-    return code ? encodeURIComponent(key) + '=' + encodeURIComponent(code).replace(/%20/g, '+') : '';
+export function inviteQuery(code, key = 'inv', params) {
+    return buildQueryString(code, key, params);
+}
+export function launchParamsFrom(query) {
+    return sanitizeLaunchParams(query);
 }
 export function inviteFromLaunch(query, key = 'inv') {
     return query?.[key] || query?.inv || query?.invite || null;

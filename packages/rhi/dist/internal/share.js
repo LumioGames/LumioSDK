@@ -1,4 +1,5 @@
 import { fail, mapError, ok } from '../result.js';
+import { sanitizeLaunchParams } from './studio.js';
 export function inviteFrom(read, name = 'inv') {
     return read(name) || read('inv') || read('invite') || null;
 }
@@ -7,6 +8,9 @@ export function publicLink(options, link) {
         const url = new URL(options.publicUrl || link.url || '');
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password)
             throw Error();
+        const extra = sanitizeLaunchParams(link.params);
+        for (const [k, v] of Object.entries(extra))
+            url.searchParams.set(k, v);
         if (link.inviteCode)
             url.searchParams.set(options.inviteParam || 'inv', link.inviteCode);
         return ok(url.href);

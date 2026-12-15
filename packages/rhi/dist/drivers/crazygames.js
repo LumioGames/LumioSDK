@@ -143,6 +143,12 @@ export function createCrazyGamesDriver(options = {}) {
             return {
                 handlers,
                 storageKind: browserStorageKind(win),
+                studio: {
+                    platformKeys: [],
+                    catalogMode: 'bundled-only',
+                    defaultGrowthTasks: ['share_challenge', 'support_author'],
+                    allowRemoteCatalog: false,
+                },
                 describe: (f) => (f === 'profile' && handlers.profile && !current ? { state: 'need_consent' } : undefined),
             };
         },
