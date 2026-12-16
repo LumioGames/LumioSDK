@@ -1,10 +1,14 @@
-import type { StudioCatalog, StudioGameCard, StudioPlatformTarget } from '../contract.js';
+import type { GrowthTaskKind, Session, StudioCatalog, StudioGameCard, StudioPlatformTarget } from '../contract.js';
 export type StudioFetch = (url: string, init?: {
     readonly signal?: unknown;
 }) => Promise<{
     readonly ok: boolean;
     json(): Promise<unknown>;
 }>;
+/** Host KV keys may only contain ASCII letters, digits, underscores and hyphens. */
+export declare function growthClaimKey(driver: string, game: string, session: Session): string;
+export declare function validTaskId(kind: unknown): kind is GrowthTaskKind;
+export declare function parseGrowthClaims(value: string | null): GrowthTaskKind[] | undefined;
 /** Pick a localized string from either a plain string or locale-keyed dictionary. */
 export declare function pickLocalizedText(value: string | Readonly<Record<string, string>> | undefined, locale: string): string;
 /** Sanitize query params into safe string key-value pairs (drops blank or malformed keys). */

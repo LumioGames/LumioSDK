@@ -1,5 +1,40 @@
 import { isValidHttpUrl } from './community.js';
 const SAFE_KEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
+/** Host KV keys may only contain ASCII letters, digits, underscores and hyphens. */
+export function growthClaimKey(driver, game, session) {
+    const part = (s) => s.replace(/[^A-Za-z0-9-]/g, (c) => '_' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    return ['growth_v1', part(driver), part(game), session.signedIn ? 'user' : 'guest', part(session.playerId ?? '')].join('__');
+}
+const taskIds = {
+    follow_author: true,
+    video_like: true,
+    video_favorite: true,
+    video_coin: true,
+    post_like: true,
+    post_favorite: true,
+    try_sibling_game: true,
+    revisit: true,
+    shortcut: true,
+    share_challenge: true,
+    community_post: true,
+    record_video: true,
+    support_author: true,
+};
+export function validTaskId(kind) {
+    return typeof kind === 'string' && Object.hasOwn(taskIds, kind);
+}
+export function parseGrowthClaims(value) {
+    if (value === null)
+        return [];
+    try {
+        const tasks = JSON.parse(value);
+        if (Array.isArray(tasks) && tasks.every(validTaskId))
+            return tasks;
+    }
+    catch {
+        // Don't overwrite unreadable data during a read-modify-write.
+    }
+}
 /** Pick a localized string from either a plain string or locale-keyed dictionary. */
 export function pickLocalizedText(value, locale) {
     if (!value)

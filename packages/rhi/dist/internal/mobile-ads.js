@@ -1,26 +1,96 @@
 import { fail, mapError, ok } from '../result.js';
+// Android GMA: 3 (ERROR_CODE_NO_FILL), 9 (MEDIATION_NO_FILL); iOS GMA: 1 (GADErrorNoFill), 9 (GADErrorMediationNoFill).
+const AD_ERROR_MAP = {
+    1: 'ad.no_fill',
+    3: 'ad.no_fill',
+    9: 'ad.no_fill',
+    NO_FILL: 'ad.no_fill',
+    REWARDED_AD_CANCELLED: 'ad.closed_early',
+};
+// Recheck age on use, with a margin before the native one-hour expiry.
+const PRELOAD_TTL_MS = 50 * 60_000;
 export async function mobileAds(ctx, ads, units, tracking) {
-    let consent = false, initialized = false;
+    let consent = false;
     let asking;
+    const slots = {};
+    function isFresh(slot) {
+        const age = slot.readyAt === null ? Infinity : Date.now() - slot.readyAt;
+        return age >= 0 && age < PRELOAD_TTL_MS;
+    }
+    function clearPreloadTimer(slot) {
+        if (slot.timer !== null) {
+            clearTimeout(slot.timer);
+            slot.timer = null;
+        }
+    }
+    function prepare(kind) {
+        const slot = slots[kind];
+        if (!slot)
+            return Promise.resolve();
+        clearPreloadTimer(slot);
+        if (isFresh(slot))
+            return Promise.resolve();
+        if (slot.pending)
+            return slot.pending;
+        slot.readyAt = null;
+        // The native event can arrive before the bridge rejects, or be the only failure signal.
+        slot.pending = new Promise((resolve, reject) => {
+            slot.failLoad = reject;
+            const request = kind === 'rewarded'
+                ? ads.prepareRewardVideoAd({ adId: slot.id })
+                : ads.prepareInterstitial({ adId: slot.id });
+            request.then(() => resolve(), reject);
+        })
+            .then(() => {
+            if (!ctx.signal.aborted)
+                slot.readyAt = Date.now();
+        })
+            .finally(() => {
+            slot.pending = null;
+            slot.failLoad = undefined;
+        });
+        return slot.pending;
+    }
+    function schedulePreload(kind) {
+        const slot = slots[kind];
+        if (!slot || ctx.signal.aborted || !consent || isFresh(slot) || slot.pending || slot.timer !== null)
+            return;
+        slot.timer = setTimeout(() => {
+            slot.timer = null;
+            if (ctx.signal.aborted || !consent || isFresh(slot) || slot.pending)
+                return;
+            void prepare(kind).catch(() => { });
+        }, 0);
+    }
     async function authorize() {
-        consent = false;
+        if (consent)
+            return ok(undefined);
         const info = await ads.requestConsentInfo();
         if (ctx.signal.aborted)
             return fail('session.disposed');
         const result = info.status === 'REQUIRED' && info.isConsentFormAvailable && ads.showConsentForm
             ? await ads.showConsentForm()
             : info;
-        if (!result.canRequestAds)
-            return fail('user.denied_privacy');
-        if (tracking && (await ads.trackingAuthorizationStatus?.())?.status === 'notDetermined')
-            await ads.requestTrackingAuthorization?.();
         if (ctx.signal.aborted)
             return fail('session.disposed');
-        if (!initialized) {
-            await ads.initialize?.();
-            initialized = true;
+        if (!result.canRequestAds)
+            return fail('user.denied_privacy');
+        if (tracking) {
+            const status = await ads.trackingAuthorizationStatus?.();
+            if (ctx.signal.aborted)
+                return fail('session.disposed');
+            if (status?.status === 'notDetermined')
+                await ads.requestTrackingAuthorization?.();
+            tracking = false;
         }
+        if (ctx.signal.aborted)
+            return fail('session.disposed');
+        await ads.initialize?.();
+        if (ctx.signal.aborted)
+            return fail('session.disposed');
         consent = true;
+        schedulePreload('rewarded');
+        schedulePreload('interstitial');
         return ok(undefined);
     }
     const handlers = {
@@ -28,47 +98,73 @@ export async function mobileAds(ctx, ads, units, tracking) {
             asking = undefined;
         })),
     };
-    let flight;
+    let busy = false;
+    let presenting;
     ctx.onCleanup(() => {
-        flight?.settle(fail('session.disposed'));
+        for (const slot of Object.values(slots)) {
+            clearPreloadTimer(slot);
+            slot.failLoad?.(fail('session.disposed'));
+            slot.readyAt = null;
+        }
+        presenting?.settle(fail('session.disposed'));
     });
-    const show = async (kind, id) => {
+    // A successful show call can resolve before display. Only dismissal completes the ad.
+    function present(kind) {
+        return new Promise((settle, failShow) => {
+            const attempt = { kind, earned: false, showed: false, settle, failShow };
+            presenting = attempt;
+            if (kind === 'rewarded') {
+                ads.showRewardVideoAd().then((reward) => {
+                    if (reward && Number(reward.amount) > 0)
+                        attempt.earned = true;
+                }, failShow);
+            }
+            else
+                ads.showInterstitial().catch(failShow);
+        });
+    }
+    const show = async (kind) => {
         if (!consent)
             return fail('user.denied_privacy');
-        if (flight)
+        if (busy)
             return fail('ad.not_ready');
-        let settle;
-        const completed = new Promise((resolve) => {
-            settle = resolve;
-        });
-        const current = { kind, earned: false, settle };
-        flight = current;
-        // Preparation and display can outlive a cancellation or a native dismissal.
-        void (async () => {
-            try {
-                if (kind === 'rewarded')
-                    await ads.prepareRewardVideoAd({ adId: id });
-                else
-                    await ads.prepareInterstitial({ adId: id });
-                if (ctx.signal.aborted || current !== flight)
-                    return;
-                if (kind === 'rewarded') {
-                    const reward = await ads.showRewardVideoAd();
-                    if (reward && Number(reward.amount) > 0)
-                        current.earned = true;
-                }
-                else
-                    await ads.showInterstitial();
-            }
-            catch (e) {
-                settle(mapError(e, { 3: 'ad.no_fill', NO_FILL: 'ad.no_fill' }));
-            }
-        })();
+        const slot = slots[kind];
+        if (!slot)
+            return fail('platform.not_wired');
+        busy = true;
+        let retry = isFresh(slot);
         try {
-            return await completed;
+            for (;;) {
+                await prepare(kind);
+                if (ctx.signal.aborted)
+                    return fail('session.disposed');
+                slot.readyAt = null;
+                try {
+                    const result = await present(kind);
+                    if (result.ok || result.code === 'ad.closed_early')
+                        schedulePreload(kind);
+                    return result;
+                }
+                catch (error) {
+                    const failure = mapError(error, AD_ERROR_MAP);
+                    if (failure.code === 'ad.closed_early')
+                        schedulePreload(kind);
+                    if (!retry || presenting?.showed || presenting?.earned || ctx.signal.aborted ||
+                        failure.code === 'ad.closed_early' || failure.code === 'user.cancel')
+                        return failure;
+                    retry = false;
+                }
+                finally {
+                    // Ignore a duplicate FailedToShow while the replacement is loading.
+                    presenting = undefined;
+                }
+            }
+        }
+        catch (error) {
+            return mapError(error, AD_ERROR_MAP);
         }
         finally {
-            flight = undefined;
+            busy = false;
             ctx.setMuted(false, 'ad');
         }
     };
@@ -87,34 +183,50 @@ export async function mobileAds(ctx, ads, units, tracking) {
             ? !ads.prepareRewardVideoAd || !ads.showRewardVideoAd
             : !ads.prepareInterstitial || !ads.showInterstitial)
             continue;
+        const slot = { id, readyAt: null, pending: null, timer: null };
+        slots[kind] = slot;
         const prefix = rewarded ? 'onRewardedVideoAd' : 'interstitialAd';
         await on(prefix + 'Showed', () => {
-            if (flight?.kind === kind)
+            if (presenting?.kind === kind) {
+                presenting.showed = true;
                 ctx.setMuted(true, 'ad');
+            }
         });
         if (rewarded)
             await on(prefix + 'Reward', () => {
-                if (flight?.kind === kind)
-                    flight.earned = true;
+                if (presenting?.kind === kind)
+                    presenting.earned = true;
             });
         await on(prefix + 'Dismissed', () => {
-            if (flight?.kind === kind)
-                flight.settle(!rewarded || flight.earned ? ok(undefined) : fail('ad.closed_early'));
+            if (presenting?.kind === kind)
+                presenting.settle(!rewarded || presenting.earned ? ok(undefined) : fail('ad.closed_early'));
         });
-        const failed = (e) => {
-            if (flight?.kind === kind)
-                flight.settle(mapError(e, { 3: 'ad.no_fill', NO_FILL: 'ad.no_fill' }));
-        };
-        await on(prefix + 'FailedToShow', failed);
-        await on(prefix + 'FailedToLoad', failed);
+        await on(prefix + 'FailedToShow', (error) => {
+            if (presenting?.kind === kind)
+                presenting.failShow(error);
+        });
+        await on(prefix + 'FailedToLoad', (error) => {
+            // Android also reports a missing native handle as FailedToLoad after rejecting show().
+            const failure = mapError(error, AD_ERROR_MAP);
+            if (failure.nativeCode === '-1' && failure.detail?.includes('not prepared')) {
+                if (presenting?.kind === kind)
+                    presenting.failShow(failure);
+                return;
+            }
+            slot.readyAt = null;
+            if (slot.failLoad)
+                slot.failLoad(failure);
+            else if (presenting?.kind === kind && !presenting.showed && !presenting.earned)
+                presenting.settle(failure);
+        });
         if (rewarded)
             handlers['ads.rewarded'] = async () => {
-                const r = await show(kind, id);
+                const r = await show(kind);
                 return r.ok ? ok('rewarded') : r;
             };
         else
             handlers['ads.interstitial'] = async () => {
-                const r = await show(kind, id);
+                const r = await show(kind);
                 return r.ok ? ok('finished') : r;
             };
     }

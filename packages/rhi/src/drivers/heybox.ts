@@ -7,9 +7,10 @@ import {
   type Handlers,
   type ScoreExtra,
   type ShareLink,
+  type StorageKind,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
-import { browserStorage, browserStorageKind } from '../internal/local.js';
+import { browserStorage, browserStorageKind, localHandlers } from '../internal/local.js';
 import { createRegionalAnalytics, type RegionalAnalyticsOptions } from '../analytics.js';
 import { storageHandlers } from '../internal/storage.js';
 import { sanitizeLaunchParams } from '../internal/studio.js';
@@ -81,6 +82,10 @@ export interface HeyboxSdk {
   };
   on?: (event: string, handler: (...args: unknown[]) => void) => (() => void) | void;
   reportError?: (error: unknown, options?: { tags?: Readonly<Record<string, string>> }) => void;
+  storage?: {
+    getStorage(options: { key: string }): Promise<{ data?: unknown }>;
+    setStorage(options: { key: string; data: unknown }): Promise<void>;
+  };
   cloud?: {
     storage?: {
       getStorage(k: string): Promise<string | undefined>;
@@ -141,6 +146,8 @@ async function hb<T>(fn: () => Promise<T>): Promise<Result<T>> {
 }
 export interface HeyboxOptions {
   window?: Window;
+  /** Use the mini-program's storage permission even when the WebView exposes localStorage. */
+  preferNativeStorage?: boolean;
   inviteParam?: string;
   decodeLegacyEnvelope?: DecodeLegacyEnvelope;
   mode?: 'local' | 'server';
@@ -165,12 +172,22 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
     async connect(ctx) {
       if (!sdk) throw new Error('platform.not_wired');
       let info: Info | undefined;
+      let identityVersion = 0;
+      let postCache: { at: number; bound: boolean; post: LinkedPostInfo | null } | null = null;
+      let postInFlight: Promise<{ bound: boolean; post: LinkedPostInfo | null }> | null = null;
+      function invalidatePost() {
+        postCache = null;
+        postInFlight = null;
+      }
       function apply(next: Info) {
+        if (info?.isHeyboxAppLoggedIn !== next.isHeyboxAppLoggedIn ||
+            info?.userInfo?.app_user_id !== next.userInfo?.app_user_id) invalidatePost();
         info = next;
-        const p = next.authorization?.profile === 'granted' ? next.userInfo?.profile : null;
+        const user = next.isHeyboxAppLoggedIn ? next.userInfo : null;
+        const p = next.authorization?.profile === 'granted' ? user?.profile : null;
         ctx.setSession({
           signedIn: next.isHeyboxAppLoggedIn,
-          playerId: next.userInfo?.app_user_id ?? null,
+          playerId: user?.app_user_id ?? null,
           profile: p ? { nickname: p.nickname, avatarUrl: p.avatar || null } : null,
         });
       }
@@ -193,12 +210,33 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
           )
         : {};
       Object.assign(handlers, base, browserStorage(win));
+      let storageKind: StorageKind = browserStorageKind(win);
+      const native = sdk.storage;
+      if (native) {
+        // Opaque frames can expose a localStorage getter that throws SecurityError.
+        let browserAvailable = false;
+        try {
+          browserAvailable = !options.preferNativeStorage && !!win?.localStorage;
+        } catch {
+          // Use the host KV.
+        }
+        if (!browserAvailable) {
+          Object.assign(handlers, localHandlers({
+            get: async (key) => (await native.getStorage({ key })).data as string | undefined,
+            set: (key, data) => native.setStorage({ key, data }),
+            remove: (key) => native.setStorage({ key, data: null }),
+          }));
+          storageKind = 'local';
+        }
+      }
       handlers.profile = async () => {
+        const version = ++identityVersion;
         const current = await hb(async () => {
           if (options.mode !== 'server') return sdk.user.getInfo();
           if (!sdk.auth || !options.exchangeProfile) throw new Error('platform.not_wired');
           return options.exchangeProfile(await sdk.auth.login({ scopes: ['profile'] }));
         });
+        if (ctx.signal.aborted || version !== identityVersion) return fail('session.changed');
         if (!current.ok) return current;
         apply(current.value);
         if (!current.value.isHeyboxAppLoggedIn) return fail('user.guest');
@@ -221,13 +259,17 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
       };
       if (share?.copyLink)
         handlers['share.copyLink'] = async (p) => {
+          const current = ctx.captureSession();
           const r = await hb(() => share.copyLink!(shareParams(p)));
+          if (!current()) return fail('session.changed');
           return r.ok ? ok('copied') : r;
         };
       if (share) {
         if (share.showShareMenu || share.copyLink)
           handlers['share.link'] = async (p) => {
             if (!share.showShareMenu) return handlers['share.copyLink']?.(p) ?? fail('platform.not_wired');
+            // The game can acknowledge share_challenge from this callback.
+            const current = ctx.captureSession();
             const post = sharePostPreset();
             const r = await hb(() =>
               share.showShareMenu!({
@@ -237,6 +279,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
                 ...(post ? { post } : {}),
               }),
             );
+            if (!current()) return fail('session.changed');
             if (!r.ok && r.code === 'platform.not_wired' && handlers['share.copyLink'])
               return handlers['share.copyLink'](p);
             return r.ok ? ok('opened') : r;
@@ -335,84 +378,84 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
         });
         handlers['analytics.track'] = (event) => transport(event, ctx.region);
       }
-      const unsubs: Array<() => void> = [];
-      let postCache: { at: number; bound: boolean; post: LinkedPostInfo | null } | null = null;
-      let postInFlight: Promise<{ bound: boolean; post: LinkedPostInfo | null }> | null = null;
       const readLinkedPost = async (force = false): Promise<{ bound: boolean; post: LinkedPostInfo | null }> => {
         if (!sdk.post?.get) return { bound: false, post: null };
-        if (!force && postCache && Date.now() - postCache.at < 1500) return postCache;
         if (postInFlight) return postInFlight;
-        const job = (async () => {
-          const r = await hb(() => sdk.post!.get!());
-          if (!r.ok || !r.value) {
-            postCache = { at: Date.now(), bound: false, post: null };
-            return postCache;
-          }
-          postCache = { at: Date.now(), bound: true, post: r.value };
-          return postCache;
-        })().finally(() => {
+        if (!force && postCache && Date.now() - postCache.at < 1500) return postCache;
+        postCache = null;
+        const job = hb(() => sdk.post!.get!()).then((r) => {
+          const post = r.ok ? r.value ?? null : null;
+          const result = { at: Date.now(), bound: !!post, post };
+          if (r.ok && postInFlight === job) postCache = result;
+          return result;
+        }).finally(() => {
           if (postInFlight === job) postInFlight = null;
         });
         postInFlight = job;
         return job;
       };
-      let disposed = false;
       if (sdk.post?.onChange) {
         try {
-          const offMaybe = sdk.post.onChange(() => {
-            postCache = null;
+          const off = sdk.post.onChange(() => {
+            invalidatePost();
             ctx.changed();
           });
-          if (typeof offMaybe === 'function') {
-            unsubs.push(offMaybe);
-          } else if (offMaybe && typeof (offMaybe as Promise<unknown>).then === 'function') {
-            void (offMaybe as Promise<unknown>).then(
-              (off) => {
-                if (typeof off !== 'function') return;
-                if (disposed) {
-                  try {
-                    (off as () => void)();
-                  } catch {
-                    // ignore late disposer errors
-                  }
-                } else {
-                  unsubs.push(off as () => void);
-                }
-              },
-              () => {},
-            );
-          }
+          if (typeof off === 'function') ctx.onCleanup(off);
+          else if (off) void off.then((remove) => ctx.onCleanup(remove)).catch(() => {});
         } catch {
           // ignore if host stub does not support post.onChange
         }
       }
       if (sdk.on) {
         let lastAccountKey: string | null | undefined;
-        const syncAccountState = async (forceRefresh: boolean) => {
-          if (options.mode === 'server') return;
-          if (!forceRefresh && sdk.auth?.getAccountState) {
+        let probeVersion = 0;
+        const signOut = () => {
+          ++identityVersion;
+          lastAccountKey = null;
+          apply({ isHeyboxAppLoggedIn: false });
+        };
+        const syncAccountState = async (loginChanged: boolean) => {
+          if (ctx.signal.aborted) return;
+          if (!loginChanged && sdk.auth?.getAccountState) {
+            // A same-account show event can precede the result of a profile permission prompt.
+            const probe = ++probeVersion;
+            const version = identityVersion;
             const st = await hb(() => sdk.auth!.getAccountState!());
+            if (ctx.signal.aborted || probe !== probeVersion || version !== identityVersion) return;
             if (st.ok) {
-              const nextKey = st.value?.isHeyboxAppLoggedIn ? (st.value.accountKey ?? null) : null;
-              const changed = lastAccountKey !== undefined && nextKey !== lastAccountKey;
+              if (st.value.isHeyboxAppLoggedIn === false) return signOut();
+              const nextKey = st.value.accountKey;
+              if (nextKey && nextKey === lastAccountKey && info?.isHeyboxAppLoggedIn) return;
+              loginChanged = lastAccountKey !== undefined && nextKey !== lastAccountKey;
               lastAccountKey = nextKey;
-              if (!changed) return;
             }
+          } else if (loginChanged) {
+            lastAccountKey = undefined;
           }
-          postCache = null;
+          if (!loginChanged && options.mode === 'server') return;
+          const version = ++identityVersion;
+          if (loginChanged) {
+            // Revoke the previous session before an asynchronous getInfo can race a native put.
+            invalidatePost();
+            apply({ isHeyboxAppLoggedIn: false });
+          }
+          if (options.mode === 'server') return;
           const next = await hb(() => sdk.user.getInfo());
-          if (next.ok) apply(next.value);
+          if (next.ok && !ctx.signal.aborted && version === identityVersion) apply(next.value);
         };
         if (sdk.auth?.getAccountState) {
           void hb(() => sdk.auth!.getAccountState!()).then((st) => {
-            if (st.ok) lastAccountKey = st.value?.isHeyboxAppLoggedIn ? (st.value.accountKey ?? null) : null;
+            if (!st.ok || identityVersion || probeVersion || ctx.signal.aborted) return;
+            if (st.value.isHeyboxAppLoggedIn === false) return signOut();
+            lastAccountKey = st.value.accountKey;
           });
         }
         try {
-          const offLogin = sdk.on('heybox_app_login_change', () => {
+          const offLogin = sdk.on('heybox_app_login_change', (state) => {
+            if ((state as Info | undefined)?.isHeyboxAppLoggedIn === false) return signOut();
             void syncAccountState(true);
           });
-          if (typeof offLogin === 'function') unsubs.push(offLogin);
+          if (typeof offLogin === 'function') ctx.onCleanup(offLogin);
         } catch {
           // ignore if host stub does not support login change event
         }
@@ -420,7 +463,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
           const offShow = sdk.on('show', () => {
             void syncAccountState(false);
           });
-          if (typeof offShow === 'function') unsubs.push(offShow);
+          if (typeof offShow === 'function') ctx.onCleanup(offShow);
         } catch {
           // ignore if host stub does not support show event
         }
@@ -537,10 +580,12 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
         return fail('platform.not_wired', kind);
       };
       handlers['growth.triggerTask'] = async (kind) => {
+        const current = ctx.captureSession();
         if (kind === 'follow_author') {
           if (!sdk.user.requestFollowAuthor) return fail('platform.not_wired', 'requestFollowAuthor');
           const r = await hb(() => sdk.user.requestFollowAuthor!());
           if (!r.ok) return r;
+          if (!current()) return fail('session.changed');
           const rawStatus = typeof r.value === 'string' ? r.value.trim().toLowerCase() : '';
           let completed = isFollowedStatus(r.value);
           if (!completed && sdk.user.getFollowStatus) {
@@ -555,6 +600,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
         }
         if (kind === 'post_like' || kind === 'post_favorite') {
           const { bound, post } = await readLinkedPost(true);
+          if (!current()) return fail('session.changed');
           if (!bound || !post) {
             return fail('platform.not_wired', 'POST_NOT_BOUND');
           }
@@ -565,13 +611,13 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
           }
           if (kind === 'post_like' && sdk.post?.setLiked) {
             const r = await hb(() => sdk.post!.setLiked!(true));
-            postCache = null;
+            invalidatePost();
             if (!r.ok) return r;
             return ok({ triggered: true, completed: true, ...(postId ? { meta: { postId } } : {}) });
           }
           if (kind === 'post_favorite' && sdk.post?.setFavorited) {
             const r = await hb(() => sdk.post!.setFavorited!(true));
-            postCache = null;
+            invalidatePost();
             if (!r.ok) return r;
             return ok({ triggered: true, completed: true, ...(postId ? { meta: { postId } } : {}) });
           }
@@ -584,6 +630,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
         if (kind === 'community_post') {
           if (sdk.post?.get && sdk.navigation?.openAppPage) {
             const { bound, post } = await readLinkedPost(false);
+            if (!current()) return fail('session.changed');
             const postId = bound && post?.id !== undefined ? String(post.id).trim() : '';
             if (postId) {
               const nav = await hb(() => sdk.navigation!.openAppPage!({ target: 'post_detail', linkId: postId }));
@@ -609,17 +656,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
           defaultGrowthTasks: ['follow_author', 'post_like', 'post_favorite', 'share_challenge'],
           allowRemoteCatalog: false,
         },
-        dispose() {
-          disposed = true;
-          while (unsubs.length > 0) {
-            try {
-              unsubs.pop()?.();
-            } catch {
-              // ignore cleanup errors
-            }
-          }
-        },
-        storageKind: browserStorageKind(win),
+        storageKind,
         describe(f, q) {
           if (f.startsWith('leaderboard.')) {
             if (boardPermission) return boardPermission;
@@ -632,7 +669,7 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
           )
             return { state: 'not_wired' };
           if (
-            (f === 'profile' || (store && f.startsWith('cloudSave.')) || (board && f === 'leaderboard.submit')) &&
+            ((f === 'profile' && options.mode !== 'server') || (store && f.startsWith('cloudSave.')) || (board && f === 'leaderboard.submit')) &&
             info?.isHeyboxAppLoggedIn === false
           )
             return { state: 'guest_restricted' };

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRhiHub } from '../dist/index.js';
+import { createRhiHub, ok } from '../dist/index.js';
+import { browser, frame, start } from './runtime-fixture.mjs';
 import { createBilibiliToyDriver } from '../dist/drivers/bilibili-toy.js';
 import { createWechatDriver } from '../dist/drivers/wechat.js';
 import { createDouyinDriver } from '../dist/drivers/douyin.js';
@@ -516,4 +517,387 @@ test('Heybox growth tasks verify follow, in-game post like/favorite, share topic
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(hbHub.session.playerId, 'u2');
   hbHub.dispose();
+  assert.equal(events.size, 0);
+});
+
+const studio = { currentGameId: 'laoba-jianbing' };
+
+test('growth claims are explicit, idempotent and scoped to game, player and sign-in state', async (t) => {
+  const driver = createSimDriver({ playerId: 'one', completedTasks: ['follow_author'] });
+  const hub = await start(t, driver, { studio });
+  const check = await hub.growth.checkTask('follow_author');
+  assert.equal(check.value.completed, true);
+  assert.equal(check.value.claimed, false);
+  assert.deepEqual(await hub.growth.claimedTasks(), ok([]));
+  const tasks = ['follow_author', 'video_coin', 'share_challenge'];
+  const results = await Promise.all([...tasks, ...tasks].map((kind) => hub.growth.markClaimed(kind)));
+  assert(results.every((r) => r.ok));
+  assert.deepEqual(await hub.growth.claimedTasks(), ok(tasks));
+  const snap = await hub.growth.snapshot(['follow_author', 'share_challenge', 'video_like']);
+  assert.deepEqual(snap.value.tasks.map((s) => [s.completed, s.claimed]), [
+    [true, true], [false, true], [false, false],
+  ]);
+  assert.equal((await hub.growth.checkTask('share_challenge')).value.claimed, true);
+  driver.setSession({ signedIn: false, playerId: null });
+  assert.deepEqual(await hub.growth.isClaimed('video_coin'), ok(false));
+  driver.setSession({ signedIn: true, playerId: 'two' });
+  assert.deepEqual(await hub.growth.claimedTasks(), ok([]));
+  driver.setSession({ signedIn: true, playerId: 'one' });
+  const other = await start(t, driver, { studio: { currentGameId: 'other' } });
+  assert.deepEqual(await other.growth.claimedTasks(), ok([]));
+  hub.dispose();
+  assert.equal((await hub.growth.markClaimed('video_like')).code, 'session.disposed');
+  await hub.init();
+  assert.deepEqual(await hub.growth.claimedTasks(), ok(tasks));
+});
+
+test('growth claims use Toy shared flags across launches, with one read per snapshot and no duplicate writes', async (t) => {
+  const shared = {};
+  let reads = 0, writes = 0;
+  const open = () => start(t, createBilibiliToyDriver({
+    sharedStorageId: 'gifts',
+    sdk: {
+      isSupport: async () => true,
+      getMyRank: async () => ({ ranked: false }),
+      getSharedStorage: async (id) => {
+        assert.equal(id, 'gifts');
+        reads++;
+        return shared;
+      },
+      setSharedStorage: async (id, items) => {
+        assert.equal(id, 'gifts');
+        writes++;
+        Object.assign(shared, items);
+      },
+    },
+  }), { studio });
+  const hub = await open();
+  assert.equal(hub.session.playerId, null);
+  const marks = await Promise.all(hub.growth.defaultTasks().map((task) => hub.growth.markClaimed(task)));
+  assert(marks.every((r) => r.ok));
+  assert.equal(reads, 1);
+  assert((await hub.growth.markClaimed('video_favorite')).ok);
+  assert.equal(writes, 1);
+  hub.dispose();
+  const next = await open();
+  reads = 0;
+  const snapshot = await next.growth.snapshot();
+  assert.equal(reads, 1);
+  assert.equal(snapshot.value.tasks.find((s) => s.kind === 'video_favorite').claimed, true);
+  assert.equal(snapshot.value.tasks.find((s) => s.kind === 'video_favorite').completed, false);
+});
+
+test('unreadable claims never get overwritten or turn an unverified task into a reward', async (t) => {
+  const b = browser();
+  let raw = '[false]', writes = 0;
+  b.window.localStorage = { getItem: () => raw, setItem: () => { writes++; } };
+  const hub = await start(t, createWebDriver({ window: b.window }), { studio });
+  assert.equal((await hub.growth.markClaimed('video_coin')).code, 'input.invalid');
+  assert.equal((await hub.growth.checkTask('video_coin')).value.claimed, undefined);
+  raw = null;
+  assert.equal((await hub.growth.markClaimed('not a task')).code, 'input.invalid');
+  assert.equal((await hub.growth.markClaimed('not_a_task')).code, 'input.invalid');
+  assert.equal(writes, 0);
+});
+
+test('growth claims survive local fallback and report failure if neither store works', async (t) => {
+  let localOnly = true, offline = false;
+  const driver = createSimDriver({
+    fault: (op) => {
+      if (localOnly && op.startsWith('studio.')) return 'platform.not_granted';
+      if (offline && op.startsWith('storage.')) return 'net.offline';
+    },
+  });
+  const hub = await start(t, driver, { studio });
+  assert((await hub.growth.markClaimed('post_like')).ok);
+  localOnly = false;
+  assert.deepEqual(await hub.growth.isClaimed('post_like'), ok(true));
+  assert((await hub.growth.markClaimed('post_like')).ok);
+  offline = true;
+  assert.deepEqual(await hub.growth.isClaimed('post_like'), ok(true), 'a repeated acknowledgement repairs a missing copy');
+  offline = false;
+  assert((await hub.growth.markClaimed('video_like')).ok);
+  offline = true;
+  assert.deepEqual(await hub.growth.claimedTasks(), ok(['post_like', 'video_like']));
+  localOnly = true;
+  assert.equal((await hub.growth.markClaimed('video_coin')).ok, false);
+  assert.equal((await hub.growth.isClaimed('video_coin')).ok, false);
+  assert.equal((await hub.growth.checkTask('video_like')).ok, true, 'claim errors must not break verification');
+  const noGame = await start(t, driver);
+  assert.equal((await noGame.growth.markClaimed('video_like')).code, 'input.invalid');
+});
+
+test('switching accounts invalidates pending claim writes, snapshots and their local fallback', async (t) => {
+  const driver = createSimDriver();
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  let writes = 0;
+  const hub = await start(t, driver, {
+    studio,
+    middleware: [async ({ feature }, next) => {
+      if (feature === 'studio.getSharedFlag') {
+        entered.resolve();
+        await gate.promise;
+      }
+      if (feature === 'studio.setSharedFlag' || feature === 'storage.set') writes++;
+      return next();
+    }],
+  });
+  const mark = hub.growth.markClaimed('video_like');
+  const snapshot = hub.growth.snapshot();
+  const played = hub.studio.hasPlayed('sibling');
+  await entered.promise;
+  driver.setSession({ signedIn: true, playerId: 'new' });
+  gate.resolve();
+  assert.equal((await mark).code, 'session.changed');
+  assert.equal((await snapshot).code, 'session.changed');
+  assert.equal((await played).code, 'session.changed');
+  assert.equal(writes, 0);
+  assert.deepEqual(await hub.growth.claimedTasks(), ok([]));
+});
+
+test('Heybox native storage keeps scoped claims without a browser or cloud save', async (t) => {
+  const saved = new Map();
+  let user = 'guest';
+  const sdk = {
+    user: { getInfo: async () => ({ isHeyboxAppLoggedIn: true, userInfo: { app_user_id: user } }) },
+    storage: {
+      getStorage: async ({ key }) => ({ data: saved.get(key) }),
+      setStorage: async ({ key, data }) => {
+        assert.match(key, /^[a-zA-Z0-9_-]{1,128}$/);
+        saved.set(key, data);
+      },
+    },
+  };
+  const open = (opts) => start(t, createHeyboxDriver(sdk, opts), { studio });
+  const b = browser();
+  b.window.localStorage = { getItem: () => null, setItem: () => {} };
+  const first = await open({ window: b.window, preferNativeStorage: true });
+  assert.equal(first.storage.kind, 'local');
+  assert((await first.growth.markClaimed('share_challenge')).ok);
+  first.dispose();
+  const hub = await open();
+  assert.deepEqual(await hub.growth.isClaimed('share_challenge'), ok(true));
+  user = 'other:玩家';
+  await hub.profile.requestProfile();
+  assert.deepEqual(await hub.growth.isClaimed('share_challenge'), ok(false));
+  assert((await hub.growth.markClaimed('post_like')).ok);
+  assert.equal(saved.size, 2);
+});
+
+test('Toy without an account probe keeps the host player’s shared flags separate from device storage', async (t) => {
+  const b = browser(), local = new Map();
+  b.window.localStorage = { getItem: (k) => local.get(k) ?? null, setItem: (k, v) => local.set(k, v) };
+  let flags = {}, liked = true;
+  const hub = await start(t, createBilibiliToyDriver({
+    window: b.window,
+    promoBvid: 'BV1test',
+    sdk: {
+      isSupport: async () => true,
+      getVideoUserActions: async () => ({ liked }),
+      getSharedStorage: async () => flags,
+      setSharedStorage: async (_, values) => { Object.assign(flags, values); },
+    },
+  }), { studio });
+  assert((await hub.growth.markClaimed('video_coin')).ok);
+  assert.equal(Object.keys(flags).length, 1);
+  assert.equal((await hub.growth.checkTask('video_like')).value.completed, true);
+  flags = {};
+  liked = false;
+  b.emit('pageshow');
+  assert.equal((await hub.growth.checkTask('video_like')).value.completed, false);
+  assert.deepEqual(await hub.growth.isClaimed('video_coin'), ok(false));
+  assert.equal(local.size, 0);
+});
+
+test('Heybox returning from a profile prompt keeps the pending result for the same account', async (t) => {
+  const events = new Map(), profile = Promise.withResolvers();
+  let reads = 0;
+  const hub = await start(t, createHeyboxDriver({
+    user: { getInfo: async () => ++reads === 1
+      ? { isHeyboxAppLoggedIn: true, userInfo: { app_user_id: 'u' } }
+      : profile.promise },
+    auth: { getAccountState: async () => ({ isHeyboxAppLoggedIn: true, accountKey: 'a' }) },
+    on: (name, fn) => { events.set(name, fn); return () => events.delete(name); },
+  }));
+  await frame();
+  const request = hub.profile.requestProfile();
+  events.get('show')();
+  await frame();
+  profile.resolve({
+    isHeyboxAppLoggedIn: true,
+    authorization: { profile: 'granted' },
+    userInfo: { app_user_id: 'u', profile: { nickname: 'player' } },
+  });
+  assert.deepEqual(await request, ok({ nickname: 'player', avatarUrl: null }));
+  assert.equal(reads, 2);
+});
+
+test('Heybox honors a confirmed logout even if getInfo is still returning the old user', async (t) => {
+  const events = new Map();
+  let loggedIn = true;
+  const hub = await start(t, createHeyboxDriver({
+    user: { getInfo: async () => ({ isHeyboxAppLoggedIn: true, userInfo: { app_user_id: 'old' } }) },
+    auth: { getAccountState: async () => ({ isHeyboxAppLoggedIn: loggedIn, accountKey: loggedIn ? 'a' : null }) },
+    on: (name, fn) => { events.set(name, fn); return () => events.delete(name); },
+  }));
+  await frame();
+  events.get('heybox_app_login_change')({ isHeyboxAppLoggedIn: false });
+  await frame();
+  assert.equal(hub.session.signedIn, false);
+  events.get('show')();
+  await frame();
+  assert.equal(hub.session.playerId, 'old');
+  loggedIn = false;
+  events.get('show')();
+  await frame();
+  assert.equal(hub.session.signedIn, false);
+});
+
+test('Heybox failed forced post refresh cannot resurrect a previously liked post', async (t) => {
+  let reads = 0;
+  const hub = await start(t, createHeyboxDriver({
+    user: { getInfo: async () => ({ isHeyboxAppLoggedIn: true, userInfo: { app_user_id: 'u' } }) },
+    post: { get: async () => {
+      if (++reads === 2) throw { code: 'RATE_LIMITED' };
+      return { viewer: { liked: reads === 1 } };
+    } },
+  }));
+  assert.equal((await hub.growth.checkTask('post_like')).value.completed, true);
+  assert.equal((await hub.growth.checkTask('post_like', { force: true })).value.completed, false);
+  assert.equal((await hub.growth.checkTask('post_like')).value.completed, false);
+});
+
+test('Heybox invalidates in-flight viewer reads on profile switch and never writes for a stale trigger', async (t) => {
+  const old = Promise.withResolvers();
+  let id = 'one', likes = 0, reads = 0;
+  const hub = await start(t, createHeyboxDriver({
+    user: { getInfo: async () => ({ isHeyboxAppLoggedIn: true, userInfo: { app_user_id: id } }) },
+    post: {
+      get: async () => ++reads === 1 ? old.promise : { id: 'new', viewer: { liked: false } },
+      setLiked: async () => { likes++; },
+    },
+  }), { studio });
+  const oldTrigger = hub.growth.triggerTask('post_like');
+  id = 'two';
+  await hub.profile.requestProfile();
+  const fresh = hub.growth.checkTask('post_like');
+  old.resolve({ id: 'old', viewer: { liked: false } });
+  assert.equal((await oldTrigger).code, 'session.changed');
+  assert.equal(likes, 0);
+  assert.equal((await fresh).value.meta.postId, 'new');
+  assert.equal((await hub.growth.checkTask('post_like')).value.meta.postId, 'new');
+  assert.equal(reads, 2);
+});
+
+test('Heybox login events supersede slow identity reads, pending shares and cloud writes immediately', async (t) => {
+  const stale = Promise.withResolvers(), read = Promise.withResolvers(), events = new Map();
+  const share = Promise.withResolvers();
+  const info = (id) => ({ isHeyboxAppLoggedIn: true, userInfo: { app_user_id: id } });
+  let calls = 0, writes = 0;
+  const hub = await start(t, createHeyboxDriver({
+    user: { getInfo: async () => ++calls === 2 ? stale.promise : info(String(calls)) },
+    share: { showShareMenu: () => share.promise },
+    cloud: { storage: { getStorage: () => read.promise, setStorage: async () => { writes++; } } },
+    on: (name, fn) => { events.set(name, fn); return () => events.delete(name); },
+  }));
+  const save = hub.cloudSave.write('p', 1, null);
+  const shared = hub.share.shareLink();
+  await frame();
+  events.get('heybox_app_login_change')();
+  read.resolve();
+  share.resolve();
+  await frame();
+  assert.equal(writes, 0);
+  assert.equal((await save).code, 'session.changed');
+  assert.equal((await shared).code, 'session.changed');
+  events.get('heybox_app_login_change')();
+  await frame();
+  stale.resolve(info('stale'));
+  await frame();
+  assert.equal(hub.session.playerId, '3');
+  hub.dispose();
+  assert.equal(events.size, 0);
+});
+
+test('Toy batches concurrent video checks, matches the requested BV and refreshes after navigation', async (t) => {
+  let videos = 0, actions = 0, liked = false;
+  const hub = await start(t, createBilibiliToyDriver({
+    sdk: {
+      isSupport: async () => true,
+      navigate: async () => { liked = true; },
+      getAuthorVideoRange: async () => {
+        videos++;
+        return [{ bvid: 'BV1test' }];
+      },
+      getVideoUserActions: async () => {
+        actions++;
+        return { items: [{ bvid: 'BVother', liked: true }, { bvid: 'BV1test', liked, coined: true }] };
+      },
+    },
+  }), { studio });
+  const snapshot = await hub.growth.snapshot(undefined, { force: true });
+  assert.deepEqual([videos, actions], [1, 1]);
+  assert.deepEqual(snapshot.value.tasks.slice(1).map((task) => task.completed), [false, false, true]);
+  await hub.growth.triggerTask('video_like');
+  assert.equal((await hub.growth.checkTask('video_like')).value.completed, true);
+  assert.equal(actions, 2);
+});
+
+test('Toy account changes invalidate cached ranks, videos, actions and outstanding calls', async (t) => {
+  const old = Promise.withResolvers();
+  let change, video = 'BVfirst', scores = 0;
+  const hub = await start(t, createBilibiliToyDriver({
+    identity: { signedIn: true, playerId: 'one' },
+    onIdentityChange: (fn) => { change = fn; return () => { change = undefined; }; },
+    sdk: {
+      isSupport: async () => true,
+      navigate: async () => {},
+      getAuthorVideoRange: async () => [{ bvid: video }],
+      getVideoUserActions: async () => video === 'BVfirst' ? old.promise : { liked: false },
+      submitScore: async ({ score }) => { scores++; return { score }; },
+    },
+  }), { studio });
+  await hub.leaderboard.submit('1', 100);
+  const first = hub.growth.checkTask('video_like');
+  await frame();
+  video = 'BVsecond';
+  change({ signedIn: true, playerId: 'two' });
+  const next = await hub.growth.checkTask('video_like');
+  assert.equal(next.value.meta.bvid, 'BVsecond');
+  old.resolve({ liked: true });
+  assert.equal((await first).code, 'session.changed');
+  assert.equal((await hub.growth.checkTask('video_like')).value.completed, false);
+  await hub.leaderboard.submit('1', 10);
+  assert.equal(scores, 2);
+  hub.dispose();
+  assert.equal(change, undefined);
+});
+
+test('Toy re-probes anonymous login on return and does not share device claims between unidentified players', async (t) => {
+  const b = browser();
+  const local = new Map();
+  b.window.localStorage = { getItem: (k) => local.get(k) ?? null, setItem: (k, v) => local.set(k, v) };
+  let signedIn = false;
+  const hub = await start(t, createBilibiliToyDriver({
+    window: b.window,
+    sdk: {
+      isSupport: async () => true,
+      getMyRank: async () => {
+        if (!signedIn) throw { code: '-101' };
+        return { ranked: false };
+      },
+      getCloudStorage: async () => ({}),
+    },
+  }), { studio });
+  assert.equal(hub.availability('cloudSave.read'), 'guest_restricted');
+  signedIn = true;
+  b.emit('visibilitychange', b.document);
+  await frame();
+  assert.equal(hub.availability('cloudSave.read'), 'available');
+  assert.equal((await hub.growth.markClaimed('video_coin')).ok, false);
+  assert.equal(local.size, 0);
+  signedIn = false;
+  b.emit('pageshow');
+  await frame();
+  assert.equal(hub.availability('cloudSave.read'), 'guest_restricted');
 });

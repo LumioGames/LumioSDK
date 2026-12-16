@@ -107,6 +107,17 @@ export interface HeyboxSdk {
     reportError?: (error: unknown, options?: {
         tags?: Readonly<Record<string, string>>;
     }) => void;
+    storage?: {
+        getStorage(options: {
+            key: string;
+        }): Promise<{
+            data?: unknown;
+        }>;
+        setStorage(options: {
+            key: string;
+            data: unknown;
+        }): Promise<void>;
+    };
     cloud?: {
         storage?: {
             getStorage(k: string): Promise<string | undefined>;
@@ -148,6 +159,8 @@ export interface HeyboxSdk {
 }
 export interface HeyboxOptions {
     window?: Window;
+    /** Use the mini-program's storage permission even when the WebView exposes localStorage. */
+    preferNativeStorage?: boolean;
     inviteParam?: string;
     decodeLegacyEnvelope?: DecodeLegacyEnvelope;
     mode?: 'local' | 'server';

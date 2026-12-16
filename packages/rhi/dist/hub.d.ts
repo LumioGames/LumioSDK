@@ -216,6 +216,10 @@ export declare class RhiHub implements RhiRuntime {
     };
     readonly growth: {
         defaultTasks: () => readonly GrowthTaskKind[];
+        claimedTasks: () => Promise<Result<readonly GrowthTaskKind[]>>;
+        isClaimed: (kind: GrowthTaskKind) => Promise<Result<boolean>>;
+        /** Acknowledge an already granted reward. Never grants or verifies a task by itself. */
+        markClaimed: (kind: GrowthTaskKind) => Promise<Result<void>>;
         checkTask: (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => Promise<Result<GrowthTaskCheck>>;
         triggerTask: (kind: GrowthTaskKind, meta?: Readonly<Record<string, Json>>) => Promise<Result<GrowthTaskTrigger>>;
         snapshot: (kinds?: readonly GrowthTaskKind[], opts?: {

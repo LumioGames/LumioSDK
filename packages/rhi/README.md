@@ -48,6 +48,12 @@ Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.
 - 历史 KV 云档保留 revision，自定义格式可用 `decodeLegacyEnvelope` 转换。`composeDrivers` 为允许的主驱动补充能力。`createRegionalAnalytics` 按地区分流并维护每个 endpoint 的 Umami 缓存。
 - 小红书按版本和白名单开放能力。Reddit 服务端将同源 POST 接至 `handleDevvitRequest`。移动端注入 `MobilePlugins`，桌面注入 `SteamBridge`。接口映射、接线示例及隐私配置见[跨平台接入指南](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md)。
 
+## 工作室任务领取记录
+
+创建 Hub 时传入稳定的 `studio.currentGameId`。`hub.growth.checkTask(kind)` 和 `snapshot()` 中，`completed` 表示平台当前核验结果，`claimed` 表示游戏已确认发奖。读取记录失败时会省略 `claimed`。游戏应先恢复存档，静默恢复已领取的奖励，只在新发奖成功后调用 `await hub.growth.markClaimed(kind)`。重复确认不会重复发奖。用 `isClaimed(kind)` 或 `claimedTasks()` 单独查询。三个方法均返回 `Result`，应检查 `ok` 并保留游戏自己的存档和冲突处理。
+
+记录按驱动、游戏、登录状态和玩家 ID 隔离，合并平台共享标记与可安全使用的 `hub.storage` 记录。内存存储仅在当前实例内有效。B 站 Toy 缺少稳定玩家 ID 时依赖宿主按账号隔离的共享存储，可通过 `identity` 和 `onIdentityChange` 提供身份与切号通知。小黑盒在浏览器存储不可用时可使用宿主本机存储，需声明 `storage` 权限。若 WebView 缓存不持久，可显式设置 `preferNativeStorage: true`。
+
 ## 运行内存示例
 
 在本包目录运行，可以看到一次成功写入和一次完整的冲突返回。

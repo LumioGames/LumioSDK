@@ -1,5 +1,5 @@
 import { embeddedHints, } from '../contract.js';
-import { browserRuntime } from '../internal/browser-runtime.js';
+import { browserRuntime, listen } from '../internal/browser-runtime.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, inviteFrom } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
@@ -26,6 +26,30 @@ async function toyCall(call) {
     catch (e) {
         return mapError(e, errors);
     }
+}
+// Like, favorite and coin share a video and an action response, including on a forced refresh.
+function cachedRead(ttl, load) {
+    let entry;
+    return {
+        clear() {
+            entry = undefined;
+        },
+        read(key, force) {
+            if (entry?.key === key && (entry.expires === undefined || (!force && Date.now() < entry.expires)))
+                return entry.promise;
+            const promise = load(key).then((value) => {
+                if (entry?.promise === promise)
+                    entry.expires = value === null ? 0 : Date.now() + ttl;
+                return value;
+            }, (error) => {
+                if (entry?.promise === promise)
+                    entry = undefined;
+                throw error;
+            });
+            entry = { key, promise };
+            return promise;
+        },
+    };
 }
 export function createBilibiliToyDriver(options = {}) {
     const win = options.window ?? globalThis.window;
@@ -80,9 +104,14 @@ export function createBilibiliToyDriver(options = {}) {
                     if (!current())
                         throw fail('session.changed');
                     try {
-                        return await call();
+                        const value = await call();
+                        if (!current())
+                            throw fail('session.changed');
+                        return value;
                     }
                     catch (e) {
+                        if (!current())
+                            throw fail('session.changed');
                         if (mapError(e, errors).nativeCode !== '307044' || attempt >= 2)
                             throw e;
                         await new Promise((resolve) => {
@@ -220,14 +249,16 @@ export function createBilibiliToyDriver(options = {}) {
             }
             if (supported.has('getUserProfile'))
                 handlers.profile = async () => {
+                    const current = ctx.captureSession();
                     const r = await toyCall(() => sdk.getUserProfile());
+                    if (!current())
+                        return fail('session.changed');
                     if (!r.ok)
                         return r;
                     if (!r.value.nickname)
                         return fail('platform.not_granted');
                     const profile = { nickname: r.value.nickname, avatarUrl: r.value.avatar || null };
-                    identity = { signedIn: true, playerId: identity?.playerId ?? null, profile };
-                    ctx.setSession(identity);
+                    setIdentity({ signedIn: true, playerId: identity?.playerId ?? null, profile });
                     return ok(profile);
                 };
             if (supported.has('getRankList'))
@@ -326,8 +357,6 @@ export function createBilibiliToyDriver(options = {}) {
                     return ok(profile);
                 };
             }
-            let cachedVideo;
-            let cachedVideoAt = 0;
             const parseVideoItem = (data, preferred) => {
                 const list = Array.isArray(data)
                     ? data
@@ -351,11 +380,8 @@ export function createBilibiliToyDriver(options = {}) {
                 }
                 if (parsed.length === 0)
                     return null;
-                if (preferred) {
-                    const exact = parsed.find((v) => v.bvid === preferred);
-                    if (exact)
-                        return exact;
-                }
+                if (preferred)
+                    return parsed.find((v) => v.bvid === preferred) ?? null;
                 if (options.videoMatchPattern) {
                     const matched = parsed.find((v) => options.videoMatchPattern.test(v.title));
                     if (matched)
@@ -363,34 +389,25 @@ export function createBilibiliToyDriver(options = {}) {
                 }
                 return parsed[0];
             };
-            const resolveFeaturedVideo = async (force = false) => {
-                if (!force && cachedVideo !== undefined && Date.now() - cachedVideoAt < 60000)
-                    return cachedVideo;
+            const featuredVideo = cachedRead(60000, async () => {
                 const pinned = options.promoBvid?.trim() ?? '';
                 if (pinned && /^BV[0-9A-Za-z]+$/.test(pinned)) {
                     if (supported.has('getAuthorVideos')) {
                         const r = await toyCall(() => sdk.getAuthorVideos({ videos: [pinned] }));
                         const found = r.ok ? parseVideoItem(r.value, pinned) : null;
-                        cachedVideo = found ?? { bvid: pinned, title: '' };
+                        if (found)
+                            return found;
                     }
-                    else {
-                        cachedVideo = { bvid: pinned, title: '' };
-                    }
-                    cachedVideoAt = Date.now();
-                    return cachedVideo;
+                    return { bvid: pinned, title: '' };
                 }
                 if (supported.has('getAuthorVideoRange')) {
                     const end = Math.max(2, Math.floor(Date.now() / 1000));
                     const start = Math.max(1, end - 180 * 24 * 60 * 60);
                     const r = await toyCall(() => sdk.getAuthorVideoRange({ start, end }));
-                    cachedVideo = r.ok ? parseVideoItem(r.value, null) : null;
-                    cachedVideoAt = Date.now();
-                    return cachedVideo;
+                    return r.ok ? parseVideoItem(r.value, null) : null;
                 }
-                cachedVideo = null;
-                cachedVideoAt = Date.now();
                 return null;
-            };
+            });
             const parseFollow = (data) => {
                 if (!data || typeof data !== 'object' || Array.isArray(data))
                     return false;
@@ -402,7 +419,7 @@ export function createBilibiliToyDriver(options = {}) {
                 const rel = typeof rec.relation === 'number' ? rec.relation : typeof rec.attribute === 'number' ? rec.attribute : null;
                 return rel === 1 || rel === 2 || rel === 6;
             };
-            const parseVideoFlags = (data) => {
+            const parseVideoFlags = (data, bvid) => {
                 if (!data || typeof data !== 'object' || Array.isArray(data))
                     return { liked: false, favorited: false, coined: false, ok: false };
                 const rec = data;
@@ -425,6 +442,9 @@ export function createBilibiliToyDriver(options = {}) {
                     if (!raw || typeof raw !== 'object' || Array.isArray(raw))
                         continue;
                     const item = raw;
+                    const id = item.bvid ?? item.bvId ?? item.bv;
+                    if (typeof id === 'string' && id.trim() !== bvid)
+                        continue;
                     const l = flag(item, ['liked', 'like', 'isLiked', 'is_liked', 'hasLike', 'has_like']);
                     const c = flag(item, ['coined', 'coin', 'coins', 'isCoined', 'is_coined', 'hasCoin', 'has_coin']);
                     const f = flag(item, ['favorited', 'fav', 'favorite', 'favored', 'collected', 'isFavorited', 'is_favorited', 'hasFav', 'has_fav']);
@@ -447,7 +467,46 @@ export function createBilibiliToyDriver(options = {}) {
                 return { liked, favorited, coined, ok: saw };
             };
             const VIDEO_TASKS = new Set(['video_like', 'video_favorite', 'video_coin']);
-            let actionsCache = null;
+            const actions = cachedRead(1500, async (bvid) => {
+                const r = await toyCall(() => sdk.getVideoUserActions({ videos: [bvid] }));
+                return r.ok ? parseVideoFlags(r.value, bvid) : null;
+            });
+            function clearAccountData() {
+                mine.clear();
+                actions.clear();
+                featuredVideo.clear();
+            }
+            function setIdentity(next) {
+                if (ctx.signal.aborted)
+                    return;
+                if (identity?.signedIn !== next.signedIn || identity.playerId !== next.playerId)
+                    clearAccountData();
+                identity = next;
+                ctx.setSession(next);
+            }
+            if (options.onIdentityChange)
+                ctx.onCleanup(options.onIdentityChange(setIdentity));
+            else if (!options.identity) {
+                let probe = 0;
+                const refreshAccount = () => {
+                    if (win?.document?.hidden || ctx.signal.aborted)
+                        return;
+                    // The rank probe only distinguishes guests. Even a signed-in return can be a new player.
+                    clearAccountData();
+                    if (!supported.has('getMyRank'))
+                        return;
+                    const version = ++probe;
+                    const current = ctx.captureSession();
+                    void toyCall(() => rank(options.accountProbeBoard ?? 1, 'all')).then((r) => {
+                        if (version !== probe || !current() || (!r.ok && r.code !== 'user.guest'))
+                            return;
+                        if (identity?.signedIn !== r.ok)
+                            setIdentity({ signedIn: r.ok, playerId: null });
+                    });
+                };
+                listen(ctx, win?.document, 'visibilitychange', refreshAccount);
+                listen(ctx, win, 'pageshow', refreshAccount);
+            }
             handlers['growth.checkTask'] = async (kind, meta) => {
                 if (kind === 'follow_author') {
                     if (!supported.has('getAuthorRelation')) {
@@ -462,21 +521,20 @@ export function createBilibiliToyDriver(options = {}) {
                 }
                 if (VIDEO_TASKS.has(kind)) {
                     const force = meta?.force === true;
-                    const video = await resolveFeaturedVideo(force);
+                    const current = ctx.captureSession();
+                    const video = await featuredVideo.read('', force);
+                    if (!current())
+                        return fail('session.changed');
                     const navAvail = supported.has('navigate') && (Boolean(video?.bvid) || Boolean(options.authorId));
                     const videoMeta = video ? { bvid: video.bvid, title: video.title } : undefined;
                     if (!video?.bvid || !supported.has('getVideoUserActions')) {
                         return ok({ completed: false, verifiable: 'verified', available: navAvail, ...(videoMeta ? { meta: videoMeta } : {}) });
                     }
-                    if (force || !actionsCache || actionsCache.bvid !== video.bvid || Date.now() - actionsCache.at > 1500) {
-                        const r = await toyCall(() => sdk.getVideoUserActions({ videos: [video.bvid] }));
-                        actionsCache = { bvid: video.bvid, at: Date.now(), flags: r.ok ? parseVideoFlags(r.value) : { liked: false, favorited: false, coined: false, ok: false } };
-                    }
-                    const f = actionsCache.flags;
-                    const completed = kind === 'video_like' ? f.liked : kind === 'video_favorite' ? f.favorited : f.coined;
+                    const f = await actions.read(video.bvid, force);
+                    const completed = kind === 'video_like' ? f?.liked : kind === 'video_favorite' ? f?.favorited : f?.coined;
                     return ok({
-                        completed,
-                        verifiable: f.ok ? 'verified' : 'callback',
+                        completed: completed === true,
+                        verifiable: f?.ok ? 'verified' : 'callback',
                         available: navAvail,
                         ...(videoMeta ? { meta: videoMeta } : {}),
                     });
@@ -493,9 +551,14 @@ export function createBilibiliToyDriver(options = {}) {
                 if (VIDEO_TASKS.has(kind)) {
                     if (!supported.has('navigate'))
                         return fail('platform.not_wired', 'navigate');
-                    const video = await resolveFeaturedVideo(true);
+                    const current = ctx.captureSession();
+                    const video = await featuredVideo.read('', true);
+                    if (!current())
+                        return fail('session.changed');
                     if (video?.bvid) {
                         const r = await toyCall(() => sdk.navigate({ type: 'video', id: video.bvid }));
+                        if (r.ok && current())
+                            actions.clear();
                         return r.ok ? ok({ triggered: true, completed: false, meta: { bvid: video.bvid, title: video.title } }) : r;
                     }
                     if (options.authorId) {

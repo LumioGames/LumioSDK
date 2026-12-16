@@ -251,3 +251,335 @@ test('AdMob respects UMP before initialization, optional ATT, distinct reward/di
   assert.equal(log.at(-1), 'hide');
   assert.equal(ad.listeners.size, 0);
 });
+test('AdMob preloads rewarded/interstitial after consent, skips duplicate prepare on show, refills after dismiss, and maps iOS no-fill codes 1/9', async (t) => {
+  const ad = bus();
+  let prepReward = 0,
+    showReward = 0,
+    prepInter = 0,
+    showInter = 0;
+  let failInterWith = null;
+  const plugin = {
+    ...ad,
+    initialize: async () => {},
+    requestConsentInfo: async () => ({ status: 'NOT_REQUIRED', canRequestAds: true, isConsentFormAvailable: false }),
+    prepareRewardVideoAd: async () => {
+      prepReward++;
+    },
+    showRewardVideoAd: async () => {
+      showReward++;
+    },
+    prepareInterstitial: async () => {
+      prepInter++;
+      if (failInterWith !== null) {
+        const code = failInterWith;
+        failInterWith = null;
+        throw { code, message: 'Request Error: No ad to show.' };
+      }
+    },
+    showInterstitial: async () => {
+      showInter++;
+    },
+  };
+  const h = await start(
+    t,
+    createCapacitorMobileDriver({
+      platform: 'ios',
+      plugins: { AdMob: plugin },
+      adUnits: { rewarded: 'r', interstitial: 'i' },
+      requestTracking: false,
+    }),
+  );
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  assert((await h.compliance.privacy()).ok);
+  // Wait for background preload scheduled after authorize()
+  await tick();
+  assert.equal(prepReward, 1, 'rewarded ad should preload in background after init');
+  assert.equal(prepInter, 1, 'interstitial ad should preload in background after init');
+
+  // Show rewarded uses preloaded cache without calling prepareRewardVideoAd a second time
+  const first = h.ads.rewarded();
+  await frame();
+  assert.equal(prepReward, 1);
+  assert.equal(showReward, 1);
+  ad.emit('onRewardedVideoAdShowed');
+  ad.emit('onRewardedVideoAdReward', { amount: 1 });
+  ad.emit('onRewardedVideoAdDismissed');
+  assert.deepEqual(await first, ok('rewarded'));
+
+  // After dismiss, background refill prepares the next rewarded ad automatically
+  await tick();
+  assert.equal(prepReward, 2, 'next rewarded ad should refill automatically after consumption');
+
+  // Second show also hits cache with zero extra prepare
+  const second = h.ads.rewarded();
+  await frame();
+  assert.equal(prepReward, 2);
+  assert.equal(showReward, 2);
+  ad.emit('onRewardedVideoAdDismissed');
+  assert.equal((await second).code, 'ad.closed_early');
+
+  // Consume the preloaded interstitial, then verify iOS GADErrorNoFill (code 1) maps to ad.no_fill
+  const interOk = h.ads.interstitial();
+  await frame();
+  assert.equal(prepInter, 1);
+  assert.equal(showInter, 1);
+  failInterWith = 1;
+  ad.emit('interstitialAdDismissed');
+  assert.deepEqual(await interOk, ok('finished'));
+  // Refill attempt hits code=1 silently in background; subsequent explicit show hits code=9 -> ad.no_fill
+  await tick();
+  assert.equal(prepInter, 2);
+  failInterWith = 9;
+  const interNoFill = await h.ads.interstitial();
+  assert.equal(interNoFill.code, 'ad.no_fill');
+  assert.equal(prepInter, 3);
+});
+test('AdMob transparently reloads once if a preloaded native ad was evicted before presentation', async (t) => {
+  const ad = bus();
+  let prep = 0,
+    shows = 0;
+  const plugin = {
+    ...ad,
+    initialize: async () => {},
+    requestConsentInfo: async () => ({ status: 'NOT_REQUIRED', canRequestAds: true, isConsentFormAvailable: false }),
+    prepareRewardVideoAd: async () => {
+      prep++;
+    },
+    showRewardVideoAd: async () => {
+      shows++;
+      if (shows === 1) throw new Error('Reward Video is Not Ready Yet');
+    },
+  };
+  const h = await start(
+    t,
+    createCapacitorMobileDriver({
+      platform: 'ios',
+      plugins: { AdMob: plugin },
+      adUnits: { rewarded: 'r' },
+      requestTracking: false,
+    }),
+  );
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  assert((await h.compliance.privacy()).ok);
+  await tick();
+  assert.equal(prep, 1);
+
+  const res = h.ads.rewarded();
+  await tick();
+  assert.equal(prep, 2, 'should transparently call prepareRewardVideoAd once after stale show error');
+  assert.equal(shows, 2);
+  ad.emit('onRewardedVideoAdShowed');
+  ad.emit('onRewardedVideoAdReward', { amount: 1 });
+  ad.emit('onRewardedVideoAdDismissed');
+  assert.deepEqual(await res, ok('rewarded'));
+});
+
+async function adFixture(t, overrides, platform = 'ios') {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const ad = bus();
+  const plugin = {
+    ...ad,
+    requestConsentInfo: async () => ({ canRequestAds: true }),
+    ...overrides(ad),
+  };
+  const hub = await start(t, createCapacitorMobileDriver({
+    platform, plugins: { AdMob: plugin }, adUnits: { rewarded: 'r', interstitial: 'i' }, requestTracking: true,
+  }));
+  const tick = async (ms = 1) => {
+    t.mock.timers.tick(ms);
+    await frame();
+  };
+  return { hub, ad, tick };
+}
+
+for (const kind of ['rewarded', 'interstitial']) {
+  test(`AdMob stale ${kind} retries once on FailedToShow, even before rejection or after resolution`, async (t) => {
+    const rewarded = kind === 'rewarded';
+    const prefix = rewarded ? 'onRewardedVideoAd' : 'interstitialAd';
+    const stale = Promise.withResolvers();
+    let loads = 0, shows = 0;
+    const { hub, ad, tick } = await adFixture(t, (events) => ({
+      [rewarded ? 'prepareRewardVideoAd' : 'prepareInterstitial']: async () => { loads++; },
+      [rewarded ? 'showRewardVideoAd' : 'showInterstitial']: async () => {
+        if (++shows !== 1 || !rewarded) return;
+        events.emit(prefix + 'FailedToShow', { code: -1 });
+        return stale.promise;
+      },
+    }));
+    assert((await hub.compliance.privacy()).ok);
+    await tick();
+    const result = hub.ads[kind]();
+    await frame();
+    if (!rewarded) ad.emit(prefix + 'FailedToShow', { code: -1 });
+    await frame();
+    assert.deepEqual([loads, shows], [2, 2]);
+    if (rewarded) stale.reject(new Error('late rejection'));
+    await frame();
+    assert.equal((await hub.ads[kind]()).code, 'ad.not_ready');
+    ad.emit(prefix + 'Showed');
+    if (rewarded) ad.emit(prefix + 'Reward', { amount: 1 });
+    ad.emit(prefix + 'Dismissed');
+    assert.deepEqual(await result, ok(rewarded ? 'rewarded' : 'finished'));
+    assert(!hub.muted);
+  });
+}
+
+test('AdMob ignores duplicate show failures during reload and never retries a second failure or a shown ad', async (t) => {
+  let loads = 0, shows = 0;
+  const reload = Promise.withResolvers();
+  const { hub, ad, tick } = await adFixture(t, () => ({
+    prepareRewardVideoAd: async () => { if (++loads === 2) await reload.promise; },
+    showRewardVideoAd: async () => { if (++shows === 1) throw new Error('evicted'); },
+  }), 'android');
+  await hub.compliance.privacy();
+  await tick();
+  const first = hub.ads.rewarded();
+  await frame();
+  assert.equal(loads, 2);
+  ad.emit('onRewardedVideoAdFailedToShow', { code: -1 });
+  reload.resolve();
+  await frame();
+  assert.equal(shows, 2);
+  ad.emit('onRewardedVideoAdFailedToShow', { code: 'second_failure' });
+  assert.equal((await first).nativeCode, 'second_failure');
+  await tick();
+  assert.deepEqual([loads, shows], [2, 2]);
+  const next = hub.ads.rewarded();
+  await frame();
+  ad.emit('onRewardedVideoAdDismissed');
+  assert.equal((await next).code, 'ad.closed_early');
+  await tick();
+  const shown = hub.ads.rewarded();
+  await frame();
+  ad.emit('onRewardedVideoAdShowed');
+  ad.emit('onRewardedVideoAdFailedToShow', { code: 'shown_failure' });
+  assert.equal((await shown).nativeCode, 'shown_failure');
+  assert.equal(shows, 4);
+  assert(!hub.muted);
+});
+
+test('AdMob FailedToLoad invalidates background work and fails an active reload without spinning on no-fill', async (t) => {
+  let loads = 0, shows = 0;
+  const preload = Promise.withResolvers(), reload = Promise.withResolvers();
+  const { hub, ad, tick } = await adFixture(t, (events) => ({
+    prepareInterstitial: async () => {
+      loads++;
+      if (loads === 1) return preload.promise;
+      if (loads === 4) return reload.promise;
+      if (loads > 4) throw { code: 3 };
+    },
+    showInterstitial: async () => {
+      if (++shows === 2) {
+        events.emit('interstitialAdFailedToShow', { code: -1 });
+        throw { code: 'AD_EXPIRED' };
+      }
+    },
+  }));
+  await hub.compliance.privacy();
+  await tick();
+  ad.emit('interstitialAdFailedToLoad', { code: 1 });
+  await tick();
+  assert.equal(loads, 1);
+  const first = hub.ads.interstitial();
+  await frame();
+  assert.deepEqual([loads, shows], [2, 1]);
+  preload.resolve();
+  ad.emit('interstitialAdDismissed');
+  assert.deepEqual(await first, ok('finished'));
+  await tick();
+  const second = hub.ads.interstitial();
+  await frame();
+  assert.deepEqual([loads, shows], [4, 2]);
+  ad.emit('interstitialAdFailedToLoad', { code: 9 });
+  assert.equal((await second).code, 'ad.no_fill');
+  reload.resolve();
+  await tick();
+  assert.deepEqual([loads, shows], [4, 2]);
+  assert.equal((await hub.ads.interstitial()).code, 'ad.no_fill');
+  await tick(60000);
+  assert.deepEqual([loads, shows], [5, 2]);
+});
+
+test('AdMob retries offline UMP and failed initialization, then reuses consent and cancels pending preloads', async (t) => {
+  let requests = 0, tracking = 0, inits = 0, loads = 0;
+  const { hub, ad, tick } = await adFixture(t, () => ({
+    requestConsentInfo: async () => {
+      if (++requests === 1) throw { code: 'network_error' };
+      return { canRequestAds: true };
+    },
+    trackingAuthorizationStatus: async () => ({ status: 'notDetermined' }),
+    requestTrackingAuthorization: async () => { tracking++; },
+    initialize: async () => { if (++inits === 1) throw { code: 'timeout' }; },
+    prepareRewardVideoAd: async () => { loads++; },
+    showRewardVideoAd: async () => {},
+  }));
+  const ask = hub.compliance.privacy;
+  assert.deepEqual((await Promise.all([ask(), ask()])).map((r) => r.code), ['net.offline', 'net.offline']);
+  assert.equal((await ask()).code, 'net.timeout');
+  await tick();
+  assert.equal(loads, 0);
+  assert.equal((await hub.ads.rewarded()).code, 'user.denied_privacy');
+  assert((await ask()).ok);
+  assert((await ask()).ok);
+  assert.deepEqual([requests, tracking, inits], [3, 1, 2]);
+  hub.dispose();
+  await tick();
+  assert.equal(loads, 0);
+  assert.equal(ad.listeners.size, 0);
+});
+
+test('AdMob coalesces pending loads, expires old handles and abandons outstanding loads on dispose', async (t) => {
+  const pending = Promise.withResolvers(), last = Promise.withResolvers();
+  let loads = 0, shows = 0;
+  const { hub, tick } = await adFixture(t, () => ({
+    prepareRewardVideoAd: async () => {
+      if (++loads === 1) return pending.promise;
+      if (loads === 3) return last.promise;
+    },
+    showRewardVideoAd: async () => {
+      shows++;
+      throw { code: 'REWARDED_AD_CANCELLED' };
+    },
+  }));
+  await hub.compliance.privacy();
+  await tick();
+  const first = hub.ads.rewarded();
+  await frame();
+  assert.deepEqual([loads, shows], [1, 0]);
+  pending.resolve();
+  assert.equal((await first).code, 'ad.closed_early');
+  await tick();
+  assert.deepEqual([loads, shows], [2, 1]);
+  await tick(50 * 60000);
+  const expired = hub.ads.rewarded();
+  await frame();
+  assert.deepEqual([loads, shows], [3, 1]);
+  hub.dispose();
+  assert.equal((await expired).ok, false);
+  last.resolve();
+  await tick();
+  assert.deepEqual([loads, shows], [3, 1]);
+});
+
+test('AdMob Android missing-handle FailedToLoad cannot cancel the new prepare or replay a cancellation', async (t) => {
+  const reload = Promise.withResolvers();
+  let loads = 0, shows = 0;
+  const missing = 'No Reward Video Ad can be shown. It was not prepared or maybe it failed to be prepared.';
+  const { hub, ad, tick } = await adFixture(t, () => ({
+    prepareRewardVideoAd: async () => { if (++loads === 2) return reload.promise; },
+    showRewardVideoAd: async () => {
+      if (++shows === 1) throw new Error(missing);
+      throw { code: 'REWARDED_AD_CANCELLED' };
+    },
+  }), 'android');
+  await hub.compliance.privacy();
+  await tick();
+  const first = hub.ads.rewarded();
+  await frame();
+  ad.emit('onRewardedVideoAdFailedToLoad', { code: -1, message: missing });
+  reload.resolve();
+  assert.equal((await first).code, 'ad.closed_early');
+  await tick();
+  assert.equal((await hub.ads.rewarded()).code, 'ad.closed_early');
+  assert.deepEqual([loads, shows], [3, 3]);
+});

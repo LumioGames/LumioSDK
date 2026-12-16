@@ -61,7 +61,10 @@ import { Lifetime } from './internal/lifetime.js';
 import { openCommunity, resolveCommunityDecision } from './internal/community.js';
 import {
   fetchRemoteStudioCatalog,
+  growthClaimKey,
+  parseGrowthClaims,
   resolveStudioGames,
+  validTaskId,
   type StudioFetch,
 } from './internal/studio.js';
 import { SaveCoalescer, SerialQueue, snapshot } from './reliability.js';
@@ -133,6 +136,7 @@ export class RhiHub implements RhiRuntime {
   #studioCatalog?: StudioCatalog;
   #studioAuthor?: StudioProfile | null;
   #studioRefresh?: Promise<Result<readonly StudioGameCard[]>>;
+  #claimBatch?: { tasks: Set<GrowthTaskKind>; result: Promise<Result<void>> };
 
   constructor(
     readonly driver: Driver,
@@ -179,6 +183,8 @@ export class RhiHub implements RhiRuntime {
   }
   #resetAccount() {
     this.#releaseChat();
+    this.#studioAuthor = undefined;
+    this.#claimBatch = undefined;
     this.#epoch++;
     this.#queue = new SerialQueue();
     this.#achievements = this.#accountAchievements();
@@ -1012,7 +1018,7 @@ export class RhiHub implements RhiRuntime {
       const value = String(Date.now());
       if (this.canUse('studio.setSharedFlag')) {
         const r = await this.#invoke('studio.setSharedFlag', key, value);
-        if (r.ok) return r;
+        if (r.ok || r.code === 'session.changed') return r;
       }
       return this.storage.set(key, value);
     },
@@ -1021,52 +1027,127 @@ export class RhiHub implements RhiRuntime {
       const key = `studio_played_${gameId.trim()}`;
       if (this.canUse('studio.getSharedFlag')) {
         const r = await this.#invoke('studio.getSharedFlag', key);
+        if (!r.ok && r.code === 'session.changed') return r;
         if (r.ok && r.value) return ok(true);
       }
       const local = await this.storage.get(key);
       return local.ok ? ok(Boolean(local.value)) : ok(false);
     },
   };
+  async #growthClaims(add?: ReadonlySet<GrowthTaskKind>): Promise<Result<readonly GrowthTaskKind[]>> {
+    if (!this.#live && this.#starting) await this.#starting;
+    if (!this.#live) return this.#blocked(this.describe('session'));
+    const game = this.options.studio?.currentGameId?.trim();
+    if (!game) return fail('input.invalid', 'Missing gameId');
+    const epoch = this.#epoch;
+    const key = growthClaimKey(this.driver.id, game, this.#session);
+    // Some hosts only report signed-in status. An unscoped device key would mix their accounts.
+    const canReadShared = this.canUse('studio.getSharedFlag');
+    const local = !!this.#session.playerId || this.storage.kind === 'account' ||
+      (!this.#session.signedIn && !canReadShared);
+    const [shared, stored] = await Promise.all([
+      canReadShared ? this.#invoke('studio.getSharedFlag', key) : undefined,
+      local && this.canUse('storage.get') ? this.storage.get(key) : undefined,
+    ]);
+    if (epoch !== this.#epoch) return fail('session.changed');
+    const remoteTasks = shared?.ok ? parseGrowthClaims(shared.value) : undefined;
+    const localTasks = stored?.ok ? parseGrowthClaims(stored.value) : undefined;
+    if (!remoteTasks && !localTasks) {
+      if (shared && !shared.ok) return shared;
+      if (stored && !stored.ok) return stored;
+      return shared || stored ? fail('input.invalid', 'Invalid growth claims') : fail('platform.not_wired');
+    }
+    const tasks = new Set([...(remoteTasks ?? []), ...(localTasks ?? [])]);
+    if (!add) return ok([...tasks]);
+    const previousSize = tasks.size;
+    for (const kind of add) tasks.add(kind);
+    const merged = [...tasks];
+    const data = JSON.stringify(merged);
+    const writes: Promise<Result<void>>[] = [];
+    // Repair a missing copy after an earlier fallback without rewriting an up-to-date store.
+    if (remoteTasks && merged.some((kind) => !remoteTasks.includes(kind)) && this.canUse('studio.setSharedFlag'))
+      writes.push(this.#invoke('studio.setSharedFlag', key, data));
+    if (localTasks && merged.some((kind) => !localTasks.includes(kind)) && this.canUse('storage.set'))
+      writes.push(this.storage.set(key, data));
+    const results = await Promise.all(writes);
+    if (epoch !== this.#epoch) return fail('session.changed');
+    if (previousSize === tasks.size || results.some((r) => r.ok)) return ok(merged);
+    return results.find((r) => !r.ok) ?? fail('platform.not_wired');
+  }
+  async #checkGrowthTask(
+    kind: GrowthTaskKind,
+    meta?: Readonly<Record<string, Json>>,
+  ): Promise<Result<GrowthTaskCheck>> {
+    if (this.canUse('growth.checkTask')) {
+      const r = await this.#invoke('growth.checkTask', kind, meta);
+      if (r.ok) return r;
+      if (r.code !== 'platform.not_wired') return r;
+    }
+    if (kind === 'revisit' && this.canUse('revisit.check')) {
+      const r = await this.revisit.check();
+      return r.ok ? ok({ completed: r.value, verifiable: 'verified', available: true }) : r;
+    }
+    if (kind === 'try_sibling_game') {
+      const targetId = typeof meta?.gameId === 'string' ? meta.gameId : this.#studioGames().find((g) => !g.current && g.canOpen)?.id;
+      if (!targetId) return ok({ completed: false, verifiable: 'verified', available: false });
+      const played = await this.studio.hasPlayed(targetId);
+      return ok({
+        completed: played.ok && played.value,
+        verifiable: this.canUse('studio.getSharedFlag') ? 'verified' : 'client',
+        available: true,
+        meta: { gameId: targetId },
+      });
+    }
+    const available =
+      kind === 'follow_author' || kind === 'community_post'
+        ? this.community.canOpen('group')
+        : kind === 'shortcut'
+          ? this.canUse('shortcut.add')
+          : kind === 'share_challenge'
+            ? this.canUse('share.link') || this.canUse('share.copyLink')
+            : kind === 'record_video'
+              ? this.canUse('recordVideo.start')
+              : kind === 'support_author'
+                ? this.support.canTrigger()
+                : false;
+    return ok({ completed: false, verifiable: 'callback', available });
+  }
   readonly growth = {
     defaultTasks: (): readonly GrowthTaskKind[] => this.#defaultGrowthTasks(),
+    claimedTasks: () => this.#growthClaims(),
+    isClaimed: async (kind: GrowthTaskKind): Promise<Result<boolean>> => {
+      if (!validTaskId(kind)) return fail('input.invalid', 'Invalid growth task');
+      const result = await this.#growthClaims();
+      return result.ok ? ok(result.value.includes(kind)) : result;
+    },
+    /** Acknowledge an already granted reward. Never grants or verifies a task by itself. */
+    markClaimed: async (kind: GrowthTaskKind): Promise<Result<void>> => {
+      if (!validTaskId(kind)) return fail('input.invalid', 'Invalid growth task');
+      if (!this.#live && this.#starting) await this.#starting;
+      if (!this.#claimBatch) {
+        // Batch same-turn grants and serialize later read-modify-writes within this account.
+        const tasks = new Set<GrowthTaskKind>();
+        const epoch = this.#epoch;
+        const result = this.#queue.run(async () => {
+          if (epoch !== this.#epoch) return fail('session.changed');
+          this.#claimBatch = undefined;
+          const saved = await this.#growthClaims(tasks);
+          return saved.ok ? ok(undefined) : saved;
+        });
+        this.#claimBatch = { tasks, result };
+      }
+      this.#claimBatch.tasks.add(kind);
+      return this.#claimBatch.result;
+    },
     checkTask: async (
       kind: GrowthTaskKind,
       meta?: Readonly<Record<string, Json>>,
     ): Promise<Result<GrowthTaskCheck>> => {
       if (!this.#live && this.#starting) await this.#starting;
-      if (this.canUse('growth.checkTask')) {
-        const r = await this.#invoke('growth.checkTask', kind, meta);
-        if (r.ok) return r;
-        if (r.code !== 'platform.not_wired') return r;
-      }
-      if (kind === 'revisit' && this.canUse('revisit.check')) {
-        const r = await this.revisit.check();
-        return r.ok ? ok({ completed: r.value, verifiable: 'verified', available: true }) : r;
-      }
-      if (kind === 'try_sibling_game') {
-        const targetId = typeof meta?.gameId === 'string' ? meta.gameId : this.#studioGames().find((g) => !g.current && g.canOpen)?.id;
-        if (!targetId) return ok({ completed: false, verifiable: 'verified', available: false });
-        const played = await this.studio.hasPlayed(targetId);
-        return ok({
-          completed: played.ok && played.value,
-          verifiable: this.canUse('studio.getSharedFlag') ? 'verified' : 'client',
-          available: true,
-          meta: { gameId: targetId },
-        });
-      }
-      const available =
-        kind === 'follow_author' || kind === 'community_post'
-          ? this.community.canOpen('group')
-          : kind === 'shortcut'
-            ? this.canUse('shortcut.add')
-            : kind === 'share_challenge'
-              ? this.canUse('share.link') || this.canUse('share.copyLink')
-              : kind === 'record_video'
-                ? this.canUse('recordVideo.start')
-                : kind === 'support_author'
-                  ? this.support.canTrigger()
-                  : false;
-      return ok({ completed: false, verifiable: 'callback', available });
+      const epoch = this.#epoch;
+      const [check, claim] = await Promise.all([this.#checkGrowthTask(kind, meta), this.growth.isClaimed(kind)]);
+      if (epoch !== this.#epoch) return fail('session.changed');
+      return check.ok && claim.ok ? ok({ ...check.value, claimed: claim.value }) : check;
     },
     triggerTask: async (
       kind: GrowthTaskKind,
@@ -1096,11 +1177,13 @@ export class RhiHub implements RhiRuntime {
       if (!this.#live && this.#starting) await this.#starting;
       const list = kinds && kinds.length > 0 ? kinds : this.#defaultGrowthTasks();
       const meta = opts?.force ? { force: true } : undefined;
-      const [authorRes, checks] = await Promise.all([
+      const epoch = this.#epoch;
+      const [authorRes, claims, checks] = await Promise.all([
         this.studio.getProfile(),
+        this.growth.claimedTasks(),
         Promise.all(
           list.map(async (kind): Promise<GrowthTaskState> => {
-            const r = await this.growth.checkTask(kind, meta);
+            const r = await this.#checkGrowthTask(kind, meta);
             if (!r.ok) return { kind, available: false, completed: false, verifiable: 'client' };
             return {
               kind,
@@ -1112,8 +1195,9 @@ export class RhiHub implements RhiRuntime {
           }),
         ),
       ]);
+      if (epoch !== this.#epoch) return fail('session.changed');
       return ok({
-        tasks: checks,
+        tasks: claims.ok ? checks.map((task) => ({ ...task, claimed: claims.value.includes(task.kind) })) : checks,
         author: authorRes.ok ? authorRes.value : null,
         updatedAt: Date.now(),
       });

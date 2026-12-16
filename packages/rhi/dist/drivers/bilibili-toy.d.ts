@@ -99,6 +99,8 @@ export interface ToyOptions extends ShareOptions {
     retryDelayMs?: number;
     sdk?: ToySdk;
     identity?: Identity;
+    /** Optional host identity feed for shells that can distinguish two signed-in players. */
+    onIdentityChange?: (listener: (identity: Identity) => void) => () => void;
     pagePath?: string;
     accountProbeBoard?: number;
     manualCopy?: CopyText;

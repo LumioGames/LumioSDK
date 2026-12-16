@@ -339,6 +339,8 @@ export type GrowthTaskKind = 'follow_author' | 'video_like' | 'video_favorite' |
 export type GrowthTaskVerification = 'verified' | 'callback' | 'client';
 export interface GrowthTaskCheck {
     readonly completed: boolean;
+    /** The game acknowledged the reward. Omitted when claim storage cannot be read. */
+    readonly claimed?: boolean;
     readonly verifiable: GrowthTaskVerification;
     readonly available?: boolean;
     readonly meta?: Readonly<Record<string, Json>>;
@@ -352,6 +354,8 @@ export interface GrowthTaskState {
     readonly kind: GrowthTaskKind;
     readonly available: boolean;
     readonly completed: boolean;
+    /** Independent of the current platform verification and retained after an unfollow. */
+    readonly claimed?: boolean;
     readonly verifiable: GrowthTaskVerification;
     readonly meta?: Readonly<Record<string, Json>>;
 }
