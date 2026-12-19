@@ -73,10 +73,16 @@ export function mapError(error, overrides) {
             : 'input.invalid'
         : undefined;
     const stable = failureCodes.find((code) => code === nativeCode);
+    const typeCode = typeof obj.type === 'string' && obj.type ? obj.type : undefined;
     const code = lookup(overrides, nativeCode) ??
         budgetCode ??
         lookup(codes, nativeCode) ??
         stable ??
+        (typeCode
+            ? (lookup(overrides, typeCode) ??
+                lookup(codes, typeCode) ??
+                failureCodes.find((candidate) => candidate === typeCode))
+            : undefined) ??
         (/cancel|auth deny/i.test(detail) ? 'user.cancel' : 'platform.error');
     return {
         ok: false,

@@ -321,6 +321,115 @@ test('Bilibili toy checks actual abilities and album receipt, preserves real sto
   };
   assert.equal((await hub.leaderboard.submit('1', 9)).code, 'rate.limited');
 });
+test('Bilibili toy transparently chunks >1024B UTF-8 cloud saves, preserves legacy single-key saves, maps 307035 and ToyError.type, and falls back when sharedStorageId is rejected', async (t) => {
+  const rows = {};
+  const removed = [];
+  const utf8Len = (s) => Buffer.byteLength(s, 'utf8');
+  let sharedCalls = 0;
+  const sdk = {
+    isSupport: async () => true,
+    getMyRank: async () => ({ ranked: false }),
+    getCloudStorage: async (keys) => {
+      const out = {};
+      for (const k of keys) if (Object.hasOwn(rows, k)) out[k] = rows[k];
+      return out;
+    },
+    setCloudStorage: async (items) => {
+      for (const [k, v] of Object.entries(items)) {
+        if (utf8Len(v) > 1024) {
+          throw { name: 'ToyError', type: 'http_error', code: 307035, message: '存储数据值超过大小限制' };
+        }
+      }
+      Object.assign(rows, items);
+    },
+    removeCloudStorage: async (keys) => {
+      removed.push(...keys);
+      for (const k of keys) delete rows[k];
+    },
+    getSharedStorage: async (storageId) => {
+      sharedCalls++;
+      if (!/^st_[a-z0-9]{16}$/.test(storageId)) {
+        throw { name: 'ToyError', type: 'invalid_param', message: `invalid shared storage id: ${storageId}` };
+      }
+      return {};
+    },
+    setSharedStorage: async (storageId) => {
+      sharedCalls++;
+      if (!/^st_[a-z0-9]{16}$/.test(storageId)) {
+        throw { name: 'ToyError', type: 'invalid_param', message: `invalid shared storage id: ${storageId}` };
+      }
+    },
+  };
+  const hub = await start(t, createBilibiliToyDriver({ sdk, retryDelayMs: 1 }), {
+    studio: { currentGameId: 'laoba-jianbing' },
+  });
+
+  // 1. Legacy single-key save (<=1024B) reads cleanly without any chunk keys
+  rows.laoba_progress_v1 = JSON.stringify({ revision: 6, updatedAt: 1000, value: { days: 1, title: '煎饼学徒' } });
+  const r1 = await hub.cloudSave.read('laoba_progress_v1');
+  assert.equal(r1.ok, true);
+  assert.equal(r1.value.revision, 6);
+  assert.equal(r1.value.value.days, 1);
+
+  // 2. Growing past 1024 UTF-8 bytes with multi-byte Chinese + emoji transparently chunks in 1 batch write
+  const bigSave = {
+    days: 12,
+    coins: 998,
+    note: '老八煎饼摊🥞'.repeat(160), // > 2500 UTF-8 bytes
+    daily: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`2026-12-${String(i + 1).padStart(2, '0')}`, { rev: 120 + i, net: 88 }])),
+  };
+  const w1 = await hub.cloudSave.write('laoba_progress_v1', bigSave, 6);
+  assert.deepEqual(w1, ok({ revision: 7 }));
+  assert(Object.keys(rows).some((k) => k === 'laoba_progress_v1_p0'));
+  assert(Object.keys(rows).some((k) => k === 'laoba_progress_v1_p2'));
+  for (const v of Object.values(rows)) assert(utf8Len(v) <= 1024, 'every stored value must stay <=1024 UTF-8 bytes');
+
+  // 3. Re-reading chunked save reconstructs the exact payload & revision
+  const r2 = await hub.cloudSave.read('laoba_progress_v1');
+  assert.equal(r2.ok, true);
+  assert.equal(r2.value.revision, 7);
+  assert.deepEqual(r2.value.value, bigSave);
+
+  // 4. Stale expectedRevision still triggers clean conflict with full reassembled remote save
+  const wConflict = await hub.cloudSave.write('laoba_progress_v1', { days: 2 }, 6);
+  assert.equal(wConflict.ok, true);
+  assert.equal(wConflict.value.conflict.revision, 7);
+  assert.deepEqual(wConflict.value.conflict.value, bigSave);
+
+  // 5. Shrinking back <=1024B returns to single-key format and cleans up stale chunk keys
+  const wSmall = await hub.cloudSave.write('laoba_progress_v1', { days: 1 }, 7);
+  assert.deepEqual(wSmall, ok({ revision: 8 }));
+  assert(utf8Len(rows.laoba_progress_v1) <= 1024);
+  await new Promise((r) => setTimeout(r, 10));
+  assert(removed.includes('laoba_progress_v1_p0'));
+  assert(!Object.hasOwn(rows, 'laoba_progress_v1_p0'));
+
+  // 6. Save exceeding max chunk budget (~30KB) fails cleanly with save.too_large (never platform.error)
+  const huge = await hub.cloudSave.write('laoba_progress_v1', { blob: 'x'.repeat(35000) }, 8);
+  assert.equal(huge.ok, false);
+  assert.equal(huge.code, 'save.too_large');
+
+  // 7. Direct server 307035 error maps to save.too_large and ToyError with code=0 still maps via .type
+  const origSet = sdk.setCloudStorage;
+  sdk.setCloudStorage = async () => {
+    throw { name: 'ToyError', type: 'http_error', code: 307035, message: '存储数据值超过大小限制' };
+  };
+  const err307035 = await hub.cloudSave.write('laoba_progress_v1', { days: 2 }, 8);
+  assert.equal(err307035.ok, false);
+  assert.equal(err307035.code, 'save.too_large');
+  sdk.setCloudStorage = async () => {
+    throw { name: 'ToyError', type: 'not_logged_in', code: 0, message: 'requires login' };
+  };
+  const errGuest = await hub.cloudSave.write('laoba_progress_v1', { days: 2 }, 8);
+  assert.equal(errGuest.ok, false);
+  assert.equal(errGuest.code, 'user.guest');
+  sdk.setCloudStorage = origSet;
+
+  // 8. Unconfigured default sharedStorageId rejected by Bilibili regex falls back cleanly to account cloud storage
+  assert.equal((await hub.studio.markPlayed('hat-king-brawl')).ok, true);
+  assert.deepEqual(await hub.studio.hasPlayed('hat-king-brawl'), ok(true));
+  assert.equal(sharedCalls, 1, 'should cache fallback after first invalid_param without spamming getSharedStorage');
+});
 test('Bilibili toy safeArea follows getContainerState, onContainerChange, window resize/orientationchange and cleans up', async (t) => {
   const listeners = new Map();
   const win = {

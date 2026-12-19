@@ -16,6 +16,7 @@ import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, inviteFrom, type CopyText } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
 import { appendQueryToPath, readSearchParams } from '../internal/studio.js';
+import { utf8ByteLength } from '../reliability.js';
 import { fail, mapError, ok, type FailureCode, type Result } from '../result.js';
 
 interface Rank {
@@ -41,6 +42,7 @@ export interface ToySdk {
   isSupport(name: string): Promise<boolean>;
   getCloudStorage?(keys: string[]): Promise<Record<string, string>>;
   setCloudStorage?(items: Record<string, string>): Promise<unknown>;
+  removeCloudStorage?(keys: string[]): Promise<unknown>;
   getSharedStorage?(storageId: string, keys?: string[]): Promise<Record<string, string>>;
   setSharedStorage?(storageId: string, items: Record<string, string>): Promise<unknown>;
   getAuthorProfile?(): Promise<Record<string, unknown>>;
@@ -77,16 +79,77 @@ export interface ToyOptions extends ShareOptions {
   accountProbeBoard?: number;
   manualCopy?: CopyText;
 }
+const TOY_MAX_VALUE_BYTES = 1024;
+const TOY_CHUNK_BYTES = 960;
+const TOY_MAX_CHUNKS = 32;
+const TOY_MAX_TOTAL_BYTES = TOY_CHUNK_BYTES * TOY_MAX_CHUNKS;
+
+function codePointUtf8Bytes(cp: number): number {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+/** Split a string into UTF-8 byte-bounded chunks without splitting surrogate pairs or multi-byte code points. */
+function splitUtf8Chunks(value: string, maxChunkBytes: number): string[] {
+  const chunks: string[] = [];
+  let cur = '';
+  let curBytes = 0;
+  for (const ch of value) {
+    const b = codePointUtf8Bytes(ch.codePointAt(0)!);
+    if (curBytes + b > maxChunkBytes) {
+      if (cur) chunks.push(cur);
+      cur = ch;
+      curBytes = b;
+    } else {
+      cur += ch;
+      curBytes += b;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
+function parseChunkManifest(raw: string): { count: number; bytes: number } | null {
+  if (!raw.startsWith('{"__rhi_chunks":')) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const count = parsed.__rhi_chunks;
+    const ver = parsed.v;
+    const bytes = parsed.b;
+    if (
+      ver === 1 &&
+      typeof count === 'number' &&
+      Number.isSafeInteger(count) &&
+      count >= 1 &&
+      count <= TOY_MAX_CHUNKS &&
+      (bytes === undefined || (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes > 0))
+    ) {
+      return { count, bytes: typeof bytes === 'number' ? bytes : 0 };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 const errors: Record<string, FailureCode> = {
+  '307035': 'save.too_large',
   '307044': 'rate.limited',
   '307001': 'user.guest',
   '307029': 'user.guest',
+  '307059': 'platform.not_granted',
+  '307060': 'platform.not_granted',
   '1102': 'user.cancel',
   unauthorized: 'user.guest',
   invalid_param: 'input.invalid',
   user_cancelled: 'user.cancel',
   '-101': 'user.guest',
   not_logged_in: 'user.guest',
+  no_permission: 'platform.not_granted',
+  network_error: 'net.offline',
+  timeout: 'net.timeout',
   unsupported: 'platform.not_wired',
   toy_context_unavailable: 'platform.not_wired',
   user_denied: 'user.cancel',
@@ -135,6 +198,7 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
       const names = [
         'getCloudStorage',
         'setCloudStorage',
+        'removeCloudStorage',
         'getSharedStorage',
         'setSharedStorage',
         'getAuthorProfile',
@@ -304,13 +368,65 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
           return image ? ok(image) : fail('platform.error', 'Missing QR image');
         };
       if (supported.has('getCloudStorage')) {
+        // Bilibili Toy enforces an exact 1024-byte UTF-8 limit per key value (error 307035).
+        // Keep <=1024B payloads as single keys (100% compatible with legacy saves) and
+        // transparently batch-chunk larger payloads across `${slot}_p0..pN` + a manifest at `slot`.
+        const knownChunks = new Map<string, number>();
         const storage = storageHandlers(
           ctx,
           {
-            get: async (k) => (await retry(() => sdk.getCloudStorage!([k])))[k],
-            set: (k, v) => retry(() => sdk.setCloudStorage!({ [k]: v })).then(() => {}),
+            get: async (k) => {
+              const res = await retry(() => sdk.getCloudStorage!([k]));
+              const raw = res?.[k];
+              if (typeof raw !== 'string' || raw === '') {
+                knownChunks.delete(k);
+                return raw;
+              }
+              const manifest = parseChunkManifest(raw);
+              if (!manifest) {
+                knownChunks.delete(k);
+                return raw;
+              }
+              knownChunks.set(k, manifest.count);
+              const partKeys = Array.from({ length: manifest.count }, (_, i) => `${k}_p${i}`);
+              const parts = await retry(() => sdk.getCloudStorage!(partKeys));
+              let combined = '';
+              for (const pk of partKeys) {
+                const chunk = parts?.[pk];
+                if (typeof chunk !== 'string') throw fail('input.invalid', `Missing cloud save chunk ${pk}`);
+                combined += chunk;
+              }
+              if (manifest.bytes > 0 && utf8ByteLength(combined) !== manifest.bytes) {
+                throw fail('input.invalid', 'Corrupted chunked cloud save length');
+              }
+              return combined;
+            },
+            set: async (k, v) => {
+              const prevChunks = knownChunks.get(k) ?? 0;
+              const totalBytes = utf8ByteLength(v);
+              let nextChunks = 0;
+              if (totalBytes <= TOY_MAX_VALUE_BYTES) {
+                await retry(() => sdk.setCloudStorage!({ [k]: v }));
+              } else {
+                const chunks = splitUtf8Chunks(v, TOY_CHUNK_BYTES);
+                if (chunks.length > TOY_MAX_CHUNKS) {
+                  throw fail('save.too_large', `Cloud save exceeds ${TOY_MAX_TOTAL_BYTES} bytes`);
+                }
+                nextChunks = chunks.length;
+                const items: Record<string, string> = {};
+                for (let i = 0; i < chunks.length; i++) items[`${k}_p${i}`] = chunks[i]!;
+                items[k] = JSON.stringify({ __rhi_chunks: chunks.length, v: 1, b: totalBytes });
+                await retry(() => sdk.setCloudStorage!(items));
+              }
+              if (nextChunks > 0) knownChunks.set(k, nextChunks);
+              else knownChunks.delete(k);
+              if (prevChunks > nextChunks && supported.has('removeCloudStorage')) {
+                const stale = Array.from({ length: prevChunks - nextChunks }, (_, i) => `${k}_p${nextChunks + i}`);
+                void retry(() => sdk.removeCloudStorage!(stale)).catch(() => {});
+              }
+            },
           },
-          undefined,
+          TOY_MAX_TOTAL_BYTES,
           errors,
           options.decodeLegacyEnvelope,
         );
@@ -389,6 +505,7 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
 
       // Studio cross-promo & author growth APIs
       const sharedId = options.sharedStorageId ?? 'lumio_studio_v1';
+      let sharedStorageFallback = false;
       if (supported.has('navigate')) {
         handlers['studio.openGame'] = async (req) => {
           const id = (req.target.toyId || req.target.slug || '').trim();
@@ -397,16 +514,34 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
           return r.ok ? ok({ gameId: req.gameId, method: 'toyNavigate' as const }) : r;
         };
       }
-      if (supported.has('getSharedStorage')) {
+      if (supported.has('getSharedStorage') || supported.has('getCloudStorage')) {
         handlers['studio.getSharedFlag'] = async (key) => {
-          const r = await toyCall(() => sdk.getSharedStorage!(sharedId, [key]));
-          return r.ok ? ok(typeof r.value?.[key] === 'string' ? r.value[key]! : null) : r;
+          if (!sharedStorageFallback && supported.has('getSharedStorage')) {
+            const r = await toyCall(() => sdk.getSharedStorage!(sharedId, [key]));
+            if (r.ok) return ok(typeof r.value?.[key] === 'string' ? r.value[key]! : null);
+            if (!supported.has('getCloudStorage') || (r.code !== 'input.invalid' && r.code !== 'platform.not_wired')) {
+              return r;
+            }
+            sharedStorageFallback = true;
+          }
+          if (!supported.has('getCloudStorage')) return fail('platform.not_wired');
+          const fb = await toyCall(() => retry(() => sdk.getCloudStorage!([key])));
+          return fb.ok ? ok(typeof fb.value?.[key] === 'string' ? fb.value[key]! : null) : fb;
         };
       }
-      if (supported.has('setSharedStorage')) {
+      if (supported.has('setSharedStorage') || supported.has('setCloudStorage')) {
         handlers['studio.setSharedFlag'] = async (key, value) => {
-          const r = await toyCall(() => sdk.setSharedStorage!(sharedId, { [key]: value }));
-          return r.ok ? ok(undefined) : r;
+          if (!sharedStorageFallback && supported.has('setSharedStorage')) {
+            const r = await toyCall(() => sdk.setSharedStorage!(sharedId, { [key]: value }));
+            if (r.ok) return ok(undefined);
+            if (!supported.has('setCloudStorage') || (r.code !== 'input.invalid' && r.code !== 'platform.not_wired')) {
+              return r;
+            }
+            sharedStorageFallback = true;
+          }
+          if (!supported.has('setCloudStorage')) return fail('platform.not_wired');
+          const fb = await toyCall(() => retry(() => sdk.setCloudStorage!({ [key]: value })));
+          return fb.ok ? ok(undefined) : fb;
         };
       }
       if (supported.has('getAuthorProfile')) {

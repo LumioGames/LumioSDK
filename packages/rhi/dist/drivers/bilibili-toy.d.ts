@@ -35,6 +35,7 @@ export interface ToySdk {
     isSupport(name: string): Promise<boolean>;
     getCloudStorage?(keys: string[]): Promise<Record<string, string>>;
     setCloudStorage?(items: Record<string, string>): Promise<unknown>;
+    removeCloudStorage?(keys: string[]): Promise<unknown>;
     getSharedStorage?(storageId: string, keys?: string[]): Promise<Record<string, string>>;
     setSharedStorage?(storageId: string, items: Record<string, string>): Promise<unknown>;
     getAuthorProfile?(): Promise<Record<string, unknown>>;
