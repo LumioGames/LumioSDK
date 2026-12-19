@@ -13,7 +13,7 @@ export function createWechatDriver(options = {}) {
             ...profileHandler(rt, true),
             ...rewardedAds(rt),
             ...interstitialAds(rt),
-            ...bannerAds(rt, 'createCustomAd', { adIntervals: 30 }),
+            ...bannerAds(rt, 'createCustomAd', { adIntervals: options.bannerAdIntervals ?? 30 }),
         };
         const passivePayload = (square = false) => {
             const { title, text, inviteCode, imageUrl, timelineImageUrl } = options.passiveShare?.() ?? {};

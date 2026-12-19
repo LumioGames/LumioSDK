@@ -46,6 +46,8 @@ export interface WechatOptions extends MiniOptions {
   readonly revisitGuide?: WechatRevisitGuide | (() => WechatRevisitGuide);
   /** Optional scene value for wx.setMessageToFriendQuery() (set false to skip). */
   readonly messageToFriendScene?: number | false;
+  /** Optional refresh interval in seconds for wx.createCustomAd() (default 30). */
+  readonly bannerAdIntervals?: number;
 }
 
 const NATIVE_DESTROY_DELAY_MS = 600;
@@ -63,7 +65,7 @@ export function createWechatDriver(options: WechatOptions = {}) {
         ...profileHandler(rt, true),
         ...rewardedAds(rt),
         ...interstitialAds(rt),
-        ...bannerAds(rt, 'createCustomAd', { adIntervals: 30 }),
+        ...bannerAds(rt, 'createCustomAd', { adIntervals: options.bannerAdIntervals ?? 30 }),
       };
 
       const passivePayload = (square = false) => {

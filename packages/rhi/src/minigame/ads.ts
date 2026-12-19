@@ -112,19 +112,49 @@ export function bannerAds(rt: MiniRuntime, method: string, args: object = {}, er
   if (!id || !rt.has(method)) return {};
   let banner: Ad | undefined;
   let visible = false;
+  let currentPlacement: string | undefined;
   let height = 0;
   let wake: (() => void) | undefined;
   let generation = 0;
+  const resolveStyle = (placement: string | undefined, width: number, h: number) => {
+    const bs = rt.options.bannerStyle;
+    return typeof bs === 'function' ? bs({ placement, width, height: h, win: rt.metrics }) : bs;
+  };
+  const notifyHidden = () => {
+    rt.options.onBannerLayout?.({
+      visible: false,
+      placement: currentPlacement,
+      top: 0,
+      left: 0,
+      width: 0,
+      height: 0,
+      win: rt.metrics,
+    });
+  };
   const place = (size?: { height: number }) => {
     const style = banner?.style;
     if (!style) return;
     height = size?.height || height || style.realHeight || 0;
     const win = rt.metrics;
-    const width = Math.min(win.width, rt.options.bannerStyle?.width ?? 320);
+    const preliminary = resolveStyle(currentPlacement, Math.min(win.width, 320), height);
+    const width = Math.min(win.width, preliminary?.width ?? 320);
+    const left = preliminary?.left ?? Math.max(0, (win.width - width) / 2);
+    const top = preliminary?.top ?? Math.max(0, win.height - win.insets.bottom - height);
     style.width = width;
-    style.left = rt.options.bannerStyle?.left ?? Math.max(0, (win.width - width) / 2);
-    style.top = rt.options.bannerStyle?.top ?? Math.max(0, win.height - win.insets.bottom - height);
-    if (height > 0 || rt.options.bannerStyle?.top !== undefined) wake?.();
+    style.left = left;
+    style.top = top;
+    if (visible) {
+      rt.options.onBannerLayout?.({
+        visible: true,
+        placement: currentPlacement,
+        top,
+        left,
+        width,
+        height: height || style.realHeight || 0,
+        win,
+      });
+    }
+    if (height > 0 || preliminary?.top !== undefined) wake?.();
   };
   rt.on('WindowResize', () => place());
   const destroy = () => {
@@ -132,31 +162,37 @@ export function bannerAds(rt: MiniRuntime, method: string, args: object = {}, er
     banner?.destroy?.();
     banner = undefined;
     height = 0;
+    notifyHidden();
   };
   rt.ctx.onCleanup(() => {
     generation++;
+    visible = false;
     wake?.();
     if (!banner?.destroy) banner?.hide?.();
     destroy();
   });
   return {
-    async 'ads.banner'(show) {
+    async 'ads.banner'(show, placement) {
       const request = ++generation;
       wake?.();
       visible = show;
+      if (show) currentPlacement = placement;
       try {
         if (!show) {
-          if (banner?.hide) await banner.hide();
-          else destroy();
+          if (banner?.hide) {
+            await banner.hide();
+            notifyHidden();
+          } else destroy();
           return ok(undefined);
         }
         if (!banner) {
           const { width, height: windowHeight } = rt.metrics;
-          const w = Math.min(width, rt.options.bannerStyle?.width ?? 320);
+          const resolved = resolveStyle(currentPlacement, Math.min(width, 320), 0);
+          const w = Math.min(width, resolved?.width ?? 320);
           banner = rt.invoke<Ad>(method, {
             adUnitId: id,
             ...args,
-            style: { left: (width - w) / 2, top: windowHeight, width: w, ...rt.options.bannerStyle },
+            style: { left: (width - w) / 2, top: windowHeight, width: w, ...resolved },
           });
           banner.onResize?.(place);
         }
@@ -164,7 +200,8 @@ export function bannerAds(rt: MiniRuntime, method: string, args: object = {}, er
         await banner.show();
         if (request !== generation || !visible) return fail('user.cancel');
         place();
-        if (!height && rt.options.bannerStyle?.top === undefined) {
+        const postStyle = resolveStyle(currentPlacement, Math.min(rt.metrics.width, 320), height);
+        if (!height && postStyle?.top === undefined) {
           if (banner.onResize && banner.style)
             await new Promise<void>((resolve) => {
               const timer = setTimeout(resolve, 600);

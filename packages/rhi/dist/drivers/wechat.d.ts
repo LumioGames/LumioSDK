@@ -18,5 +18,7 @@ export interface WechatOptions extends MiniOptions {
     readonly revisitGuide?: WechatRevisitGuide | (() => WechatRevisitGuide);
     /** Optional scene value for wx.setMessageToFriendQuery() (set false to skip). */
     readonly messageToFriendScene?: number | false;
+    /** Optional refresh interval in seconds for wx.createCustomAd() (default 30). */
+    readonly bannerAdIntervals?: number;
 }
 export declare function createWechatDriver(options?: WechatOptions): import("../contract.js").Driver;

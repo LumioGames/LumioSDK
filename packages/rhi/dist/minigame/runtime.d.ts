@@ -7,12 +7,28 @@ export interface LaunchInfo {
     shareTicket?: string;
     [key: string]: unknown;
 }
+export interface BannerLayoutInfo {
+    readonly visible: boolean;
+    readonly placement?: string;
+    readonly top: number;
+    readonly left: number;
+    readonly width: number;
+    readonly height: number;
+    readonly win: ViewportMetrics;
+}
+export type BannerStyleResolver = (info: {
+    readonly placement?: string;
+    readonly width: number;
+    readonly height: number;
+    readonly win: ViewportMetrics;
+}) => Record<string, number> | undefined;
 export interface MiniOptions {
     readonly namespace?: object;
     readonly uiHints?: Partial<UiHints>;
     readonly adUnits?: Partial<Record<'rewarded' | 'interstitial' | 'banner', string>>;
     readonly rewardedPlacements?: Readonly<Record<string, string>>;
-    readonly bannerStyle?: Record<string, number>;
+    readonly bannerStyle?: Record<string, number> | BannerStyleResolver;
+    readonly onBannerLayout?: (info: BannerLayoutInfo) => void;
     readonly button?: {
         text?: string;
         anchor?: 'center' | 'bottom';
