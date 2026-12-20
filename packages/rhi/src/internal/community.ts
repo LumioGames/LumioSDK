@@ -84,7 +84,7 @@ export async function openCommunity(
   const primary = await attempt(action);
   if (primary.ok) return ok({ action });
   if (primary.code === 'user.cancel') return primary;
-  if (!url || action === 'copyUrl' || !actions.copyUrl) return primary;
+  if (!url || action === 'copyUrl' || action === 'openPrivacy' || !actions.copyUrl) return primary;
   const copied = await attempt('copyUrl');
   return copied.ok ? ok({ action: 'copyUrl', fallbackFrom: action }) : copied;
 }

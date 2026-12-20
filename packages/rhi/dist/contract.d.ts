@@ -197,7 +197,7 @@ export interface SharePost {
     readonly image?: ShareImage;
 }
 export type ShareOutcome = 'opened' | 'shared' | 'copied' | 'requested';
-export type CommunityAction = 'openUrl' | 'copyUrl' | 'showQr' | 'gameClub' | 'serviceChat' | 'followAccount' | 'appreciation' | 'openPost';
+export type CommunityAction = 'openUrl' | 'copyUrl' | 'showQr' | 'gameClub' | 'serviceChat' | 'followAccount' | 'appreciation' | 'openPost' | 'openPrivacy';
 export type CommunityEntryId = 'site' | 'group' | 'feedback' | 'terms' | 'privacy';
 export type CommunityPlacement = 'title' | 'menu' | 'legal';
 export interface CommunityTarget {

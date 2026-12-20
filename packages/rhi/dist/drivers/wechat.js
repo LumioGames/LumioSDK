@@ -214,6 +214,8 @@ export function createWechatDriver(options = {}) {
             community.serviceChat = () => completed(rt.call('openCustomerServiceConversation'));
         if (rt.has('createGameClubButton'))
             community.gameClub = () => completed(nativeButton(rt, 'createGameClubButton', { icon: 'green' }, { deferDestroyMs: NATIVE_DESTROY_DELAY_MS }));
+        if (rt.has('openPrivacyContract'))
+            community.openPrivacy = () => completed(rt.call('openPrivacyContract'));
         if (rt.has('getGameRecorder') && rt.has('operateGameRecorderVideo'))
             Object.assign(handlers, recorder(rt, () => {
                 const rec = rt.invoke('getGameRecorder');
@@ -267,8 +269,13 @@ export function createWechatDriver(options = {}) {
                         ? { state: 'available', action: 'serviceChat' }
                         : { state: 'off', reason: 'WeChat forbids external website links without serviceChat' };
                 }
-                if ((entry === 'terms' || entry === 'privacy') && target?.url && actions.copyUrl) {
-                    return { state: 'available', action: 'copyUrl' };
+                if (entry === 'privacy') {
+                    return actions.openPrivacy
+                        ? { state: 'available', action: 'openPrivacy' }
+                        : { state: 'off', reason: 'WeChat requires wx.openPrivacyContract to open privacy policy in-app' };
+                }
+                if (entry === 'terms') {
+                    return { state: 'off', reason: 'WeChat forbids external legal URL links without an in-app viewer' };
                 }
                 return { state: 'off', reason: 'WeChat restricts off-platform traffic diversion' };
             },

@@ -200,6 +200,8 @@ export function createDouyinDriver(options = {}) {
                 return r.ok ? ok({ gameId: games[0].gameId, method: 'moreGamesModal' }) : r;
             };
         }
+        if (rt.has('openPrivacyContract'))
+            community.openPrivacy = () => completed(rt.call('openPrivacyContract'));
         return {
             handlers,
             community,
@@ -220,6 +222,9 @@ export function createDouyinDriver(options = {}) {
                 }
                 if (entry === 'site') {
                     return { state: 'off', reason: 'Douyin forbids off-platform website diversion' };
+                }
+                if (entry === 'privacy' && actions.openPrivacy) {
+                    return { state: 'available', action: 'openPrivacy' };
                 }
                 if ((entry === 'terms' || entry === 'privacy') && target?.url && actions.copyUrl) {
                     return { state: 'available', action: 'copyUrl' };

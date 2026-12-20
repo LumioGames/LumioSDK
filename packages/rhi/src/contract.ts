@@ -199,7 +199,8 @@ export type CommunityAction =
   | 'serviceChat'
   | 'followAccount'
   | 'appreciation'
-  | 'openPost';
+  | 'openPost'
+  | 'openPrivacy';
 export type CommunityEntryId = 'site' | 'group' | 'feedback' | 'terms' | 'privacy';
 export type CommunityPlacement = 'title' | 'menu' | 'legal';
 export interface CommunityTarget {

@@ -165,14 +165,23 @@ test('SDK community & support rules adapt automatically per platform (Web, Lumio
   assert.deepEqual(hbHub.support.describe(), { state: 'available', kind: 'followAccount' });
   appreciateUnsupported = false;
 
-  // 4. WeChat: group -> gameClub, feedback -> native feedback, site -> off by default (serviceChat when enabled), terms/privacy -> copyUrl
+  // 4. WeChat: group -> gameClub, feedback -> native feedback, site -> off by default (serviceChat when enabled),
+  //    privacy -> native openPrivacyContract (never copyUrl), terms -> off
   const wxCalls = [];
-  const makeWxNs = () => ({
+  const makeWxNs = (withPrivacyContract = true) => ({
     getSystemInfoSync: () => ({ windowWidth: 375, windowHeight: 812, language: 'zh_CN' }),
     setClipboardData: ({ data, success }) => {
       wxCalls.push(`copy:${data}`);
       success({});
     },
+    ...(withPrivacyContract
+      ? {
+          openPrivacyContract: ({ success }) => {
+            wxCalls.push('openPrivacyContract');
+            success({});
+          },
+        }
+      : {}),
     openCustomerServiceConversation: ({ success }) => {
       wxCalls.push('serviceChat');
       success({});
@@ -190,17 +199,20 @@ test('SDK community & support rules adapt automatically per platform (Web, Lumio
       destroy() {},
     }),
   });
-  const wxDefault = await start(t, createWechatDriver({ namespace: makeWxNs() }), { communityEntries: ENTRIES });
+  const wxDefault = await start(t, createWechatDriver({ namespace: makeWxNs(true) }), { communityEntries: ENTRIES });
   assert.equal(wxDefault.community.describeEntry('group').action, 'gameClub');
   assert.equal(wxDefault.community.describeEntry('feedback').action, 'feedback');
   assert.equal(wxDefault.community.describeEntry('site').state, 'off');
-  assert.equal(wxDefault.community.describeEntry('terms').action, 'copyUrl');
-  assert.equal(wxDefault.community.describeEntry('privacy').action, 'copyUrl');
+  assert.equal(wxDefault.community.describeEntry('terms').state, 'off');
+  assert.equal(wxDefault.community.describeEntry('privacy').action, 'openPrivacy');
   assert.deepEqual(await wxDefault.community.openEntry('group'), ok({ action: 'gameClub' }));
-  assert.deepEqual(await wxDefault.community.openEntry('terms'), ok({ action: 'copyUrl' }));
-  assert.deepEqual(wxCalls, ['copy:https://lumiogames.cn/legal/terms']);
+  assert.deepEqual(await wxDefault.community.openEntry('privacy'), ok({ action: 'openPrivacy' }));
+  assert.deepEqual(wxCalls, ['openPrivacyContract']);
 
-  const wxWithService = await start(t, createWechatDriver({ namespace: makeWxNs(), serviceChat: true }), {
+  const wxNoPrivacyApi = await start(t, createWechatDriver({ namespace: makeWxNs(false) }), { communityEntries: ENTRIES });
+  assert.equal(wxNoPrivacyApi.community.describeEntry('privacy').state, 'off');
+
+  const wxWithService = await start(t, createWechatDriver({ namespace: makeWxNs(true), serviceChat: true }), {
     communityEntries: ENTRIES,
   });
   assert.equal(wxWithService.community.describeEntry('site').action, 'serviceChat');
