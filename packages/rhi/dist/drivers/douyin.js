@@ -1,6 +1,6 @@
 import { autoPromptPrivacy } from '../internal/privacy.js';
 import { completed, miniDriver, profileHandler } from '../minigame/runtime.js';
-import { inviteQuery, miniShare, sidebar } from '../minigame/features.js';
+import { inviteQuery, miniShare, openPrivacyContract, sidebar } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
 import { recorder } from '../minigame/recorder.js';
 import { fail, ok } from '../result.js';
@@ -206,7 +206,7 @@ export function createDouyinDriver(options = {}) {
             };
         }
         if (rt.has('openPrivacyContract'))
-            community.openPrivacy = () => completed(rt.call('openPrivacyContract'));
+            community.openPrivacy = () => openPrivacyContract(rt, 'douyin');
         return {
             handlers,
             community,

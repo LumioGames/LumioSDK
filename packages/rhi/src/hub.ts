@@ -36,6 +36,8 @@ import type {
   Json,
   MaybePromise,
   Middleware,
+  NativeHotspotKind,
+  NativeHotspotSpec,
   Operation,
   PrivacyPolicyConfig,
   PrivacyScope,
@@ -403,9 +405,15 @@ export class RhiHub implements RhiRuntime {
     if (this.#closed) return;
     this.#closed = true;
     const controller = this.#controller;
+    const live = this.#live;
     this.#controller = undefined;
     this.#starting = undefined;
     this.#live = undefined;
+    try {
+      live?.syncNativeHotspots?.([]);
+    } catch (error) {
+      globalThis.reportError?.(error);
+    }
     this.#setPrivacyStatus(this.privacy.policy.gatedScopes.length ? 'unknown' : 'not_required');
     this.#releaseChat();
     controller?.abort();
@@ -614,6 +622,13 @@ export class RhiHub implements RhiRuntime {
     };
   }
   onViewportChange = (fn: (metrics: ViewportMetrics) => void) => this.#runtime.viewportChanges.add(fn);
+  readonly nativeHotspots = {
+    supported: (): readonly NativeHotspotKind[] => this.#live?.supportedNativeHotspots ?? [],
+    has: (kind: NativeHotspotKind): boolean => this.nativeHotspots.supported().includes(kind),
+    /** Replace the entire visible set. Omit obscured controls so they cannot intercept taps. */
+    sync: (spots: readonly NativeHotspotSpec[]): void => this.#live?.syncNativeHotspots?.(spots),
+    clear: (): void => this.nativeHotspots.sync([]),
+  };
   readonly onOrientationChange = (fn: (value: Orientation) => void) => this.#runtime.orientationChanges.add(fn);
   get orientation() {
     const state = this.#runtime;

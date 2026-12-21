@@ -334,9 +334,16 @@ export class RhiHub {
             return;
         this.#closed = true;
         const controller = this.#controller;
+        const live = this.#live;
         this.#controller = undefined;
         this.#starting = undefined;
         this.#live = undefined;
+        try {
+            live?.syncNativeHotspots?.([]);
+        }
+        catch (error) {
+            globalThis.reportError?.(error);
+        }
         this.#setPrivacyStatus(this.privacy.policy.gatedScopes.length ? 'unknown' : 'not_required');
         this.#releaseChat();
         controller?.abort();
@@ -552,6 +559,13 @@ export class RhiHub {
         };
     }
     onViewportChange = (fn) => this.#runtime.viewportChanges.add(fn);
+    nativeHotspots = {
+        supported: () => this.#live?.supportedNativeHotspots ?? [],
+        has: (kind) => this.nativeHotspots.supported().includes(kind),
+        /** Replace the entire visible set. Omit obscured controls so they cannot intercept taps. */
+        sync: (spots) => this.#live?.syncNativeHotspots?.(spots),
+        clear: () => this.nativeHotspots.sync([]),
+    };
     onOrientationChange = (fn) => this.#runtime.orientationChanges.add(fn);
     get orientation() {
         const state = this.#runtime;

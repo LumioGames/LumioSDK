@@ -1,4 +1,4 @@
-import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, GrowthSnapshot, GrowthTaskCheck, GrowthTaskKind, GrowthTaskTrigger, Json, MaybePromise, Middleware, PrivacyPolicyConfig, PrivacyScope, PrivacyStatus, Session, ShareImage, ShareLink, StudioCatalog, StudioCatalogMode, StudioDecision, StudioGameCard, StudioJumpReceipt, StudioOpenGameRequest, StudioProfile, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
+import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, GrowthSnapshot, GrowthTaskCheck, GrowthTaskKind, GrowthTaskTrigger, Json, MaybePromise, Middleware, NativeHotspotKind, NativeHotspotSpec, PrivacyPolicyConfig, PrivacyScope, PrivacyStatus, Session, ShareImage, ShareLink, StudioCatalog, StudioCatalogMode, StudioDecision, StudioGameCard, StudioJumpReceipt, StudioOpenGameRequest, StudioProfile, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
 import { privacyScopeOfFeature } from './internal/privacy.js';
 import { type StudioFetch } from './internal/studio.js';
 import { SaveCoalescer } from './reliability.js';
@@ -73,6 +73,13 @@ export declare class RhiHub implements RhiRuntime {
         readonly metrics: ViewportMetrics;
     };
     onViewportChange: (fn: (metrics: ViewportMetrics) => void) => Unsubscribe;
+    readonly nativeHotspots: {
+        supported: () => readonly NativeHotspotKind[];
+        has: (kind: NativeHotspotKind) => boolean;
+        /** Replace the entire visible set. Omit obscured controls so they cannot intercept taps. */
+        sync: (spots: readonly NativeHotspotSpec[]) => void;
+        clear: () => void;
+    };
     readonly onOrientationChange: (fn: (value: Orientation) => void) => Unsubscribe;
     get orientation(): {
         readonly current: Orientation;

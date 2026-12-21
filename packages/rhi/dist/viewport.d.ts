@@ -6,6 +6,20 @@ export interface SafeRect {
     readonly width: number;
     readonly height: number;
 }
+/** A rectangle in the game's design coordinates. */
+export interface DesignRect {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+}
+/** A rectangle in logical viewport pixels, suitable for native overlays. */
+export interface ViewportRect {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+}
 /** Fitted stage rectangle in backing-store (device) pixels plus scale factor. */
 export interface ViewportCanvasLayout {
     readonly scale: number;
@@ -56,6 +70,8 @@ export declare function toDesignPoint(clientX: number, clientY: number, layout: 
     readonly x: number;
     readonly y: number;
 };
+/** Inverts the pointer transform, retaining fractional logical pixels until the host rounds them. */
+export declare function fromDesignRect(rect: DesignRect, layout: ViewportCanvasLayout, dpr: number): ViewportRect;
 /**
  * Normalizes a minigame `safeArea` rect into logical (CSS) four-sided insets.
  * Automatically detects hosts that mistakenly return physical pixels (e.g. high-DPR Android/iOS shells)

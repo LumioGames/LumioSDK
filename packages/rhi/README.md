@@ -58,6 +58,29 @@ Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.
 
 各驱动的默认范围、授权流程和迁移示例见[隐私策略与同意态](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md#隐私策略与同意态)。
 
+## 小游戏隐私指引与原生按钮
+
+微信和抖音提供 `openPrivacyContract` 时，直接在玩家点击时调用 `hub.community.openEntry('privacy')`。原生页面打开失败时，驱动尝试在应用内展示摘要。玩家取消时保留 `user.cancel`，弹窗也失败时保留原始错误。查看指引不会授予隐私权限。可在驱动选项中通过 `privacyContract` 传入 `{ title, content, confirmText }` 或返回该对象的函数，按游戏实际使用的数据和语言定制文案。
+
+微信支持在画布按钮上覆盖透明原生按钮。用 `hub.nativeHotspots.supported()` 查询可用的 `gameClub`、`feedback`、`profile`。将绘制时使用的布局和 DPR 传给 `fromDesignRect`，结果已包含安全区偏移，单位为逻辑像素。
+
+```js
+import { fromDesignRect } from '@lumiogames/rhi';
+
+function syncMenu(hub, layout, visibleButtons) {
+  const { dpr } = hub.viewport.metrics;
+  hub.nativeHotspots.sync(visibleButtons
+    .filter(({ kind }) => hub.nativeHotspots.has(kind))
+    .map(({ kind, rect, onTrigger }) => ({
+      kind,
+      rect: fromDesignRect(rect, layout, dpr), // rect 为画布设计坐标 { x, y, w, h }
+      onTrigger,
+    })));
+}
+```
+
+每次同步传入所有可点击的按钮，每种最多一个。弹窗遮挡或离开菜单时移除对应项，全部隐藏时调用 `hub.nativeHotspots.clear()`，返回前台或布局改变后重新同步。同一位置可每帧同步。原生按钮接管点击后，在 `onTrigger` 中检查 `result.ok`，避免再从画布点击事件调用同一功能。资料授权成功后可读取 `hub.session.profile`。不支持热点时可继续使用原有的 `community.openEntry` 和 `profile.requestProfile`。
+
 ## 工作室任务领取记录
 
 创建 Hub 时传入稳定的 `studio.currentGameId`。`hub.growth.checkTask(kind)` 和 `snapshot()` 中，`completed` 表示平台当前核验结果，`claimed` 表示游戏已确认发奖。读取记录失败时会省略 `claimed`。游戏应先恢复存档，静默恢复已领取的奖励，只在新发奖成功后调用 `await hub.growth.markClaimed(kind)`。重复确认不会重复发奖。用 `isClaimed(kind)` 或 `claimedTasks()` 单独查询。三个方法均返回 `Result`，应检查 `ok` 并保留游戏自己的存档和冲突处理。

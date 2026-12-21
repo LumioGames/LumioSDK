@@ -8,6 +8,22 @@ export interface SafeRect {
   readonly height: number;
 }
 
+/** A rectangle in the game's design coordinates. */
+export interface DesignRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+/** A rectangle in logical viewport pixels, suitable for native overlays. */
+export interface ViewportRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 /** Fitted stage rectangle in backing-store (device) pixels plus scale factor. */
 export interface ViewportCanvasLayout {
   readonly scale: number;
@@ -173,6 +189,21 @@ export function toDesignPoint(
   return {
     x: Math.floor((clientX * dpr - layout.offX) / layout.scale),
     y: Math.floor((clientY * dpr - layout.offY) / layout.scale),
+  };
+}
+
+/** Inverts the pointer transform, retaining fractional logical pixels until the host rounds them. */
+export function fromDesignRect(rect: DesignRect, layout: ViewportCanvasLayout, dpr: number): ViewportRect {
+  const safeDpr = positiveFinite(dpr) ?? 1;
+  const left = (layout.offX + rect.x * layout.scale) / safeDpr;
+  const top = (layout.offY + rect.y * layout.scale) / safeDpr;
+  // An invalid origin must not turn into a clickable control at the viewport corner.
+  if (!Number.isFinite(left) || !Number.isFinite(top)) return { left: 0, top: 0, width: 0, height: 0 };
+  return {
+    left: Math.max(0, left),
+    top: Math.max(0, top),
+    width: cleanInset((rect.w * layout.scale) / safeDpr),
+    height: cleanInset((rect.h * layout.scale) / safeDpr),
   };
 }
 

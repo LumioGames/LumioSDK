@@ -65,6 +65,8 @@ export function composeDrivers(primary, fallback) {
             const connection = {
                 prepare: (f) => (owns(f) ? first.prepare?.(f) : second.prepare?.(f)),
                 handlers,
+                supportedNativeHotspots: first.supportedNativeHotspots,
+                syncNativeHotspots: first.syncNativeHotspots,
                 storageKind: first.storageKind ?? second.storageKind,
                 autoCloud: first.autoCloud,
                 onMessage: first.onMessage ?? second.onMessage,

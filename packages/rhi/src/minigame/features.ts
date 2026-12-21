@@ -1,9 +1,46 @@
 import type { BoardQuery, Handlers, ShareImage, ViewHandle } from '../contract.js';
-import { fail, ok } from '../result.js';
-import { completed, type LaunchInfo, type MiniRuntime } from './runtime.js';
+import { fail, ok, type Result } from '../result.js';
+import { completed, type LaunchInfo, type MiniRuntime, type PrivacyContractFallback } from './runtime.js';
 
 export { inviteQuery, readInviteQuery } from './share.js';
 import { inviteQuery } from './share.js';
+
+export async function openPrivacyContract(rt: MiniRuntime, platform: 'wechat' | 'douyin'): Promise<Result<void>> {
+  // The native viewer must start in the original tap, before any settings lookup.
+  const r = await completed(rt.call('openPrivacyContract'));
+  if (r.ok || r.code === 'user.cancel' || rt.ctx.signal.aborted) return r;
+  try {
+    console.warn(`[rhi:${platform}] openPrivacyContract failed:`, r.detail ?? r.code);
+  } catch {
+    // A host without a working console can still present the summary.
+  }
+  if (!rt.has('showModal')) return r;
+
+  let copy: PrivacyContractFallback = {};
+  try {
+    const custom = rt.options.privacyContract;
+    copy = (typeof custom === 'function' ? custom() : custom) ?? {};
+  } catch {
+    // A failed localization lookup should still leave the default guidance available.
+  }
+  let title = copy.title?.trim();
+  if (!title && rt.has('getPrivacySetting')) {
+    const setting = await rt.call<{ privacyContractName?: string }>('getPrivacySetting');
+    if (setting.ok && typeof setting.value?.privacyContractName === 'string')
+      title = setting.value.privacyContractName.trim();
+  }
+  const host = platform === 'wechat' ? '微信' : '抖音';
+  const modal = await rt.call('showModal', {
+    title: title || '用户隐私保护指引',
+    content:
+      copy.content ??
+      `本小游戏严格遵守${host}官方《用户隐私保护指引》，仅在您主动使用昵称头像上榜、好友排行、保存分享图或复制内容时经官方授权处理对应信息，不收集无关个人数据。您也可随时在${host}小游戏右上角「···」→「设置」中查看与管理隐私授权。`,
+    showCancel: false,
+    confirmText: copy.confirmText ?? '知道了',
+  });
+  return modal.ok ? ok(undefined) : r;
+}
+
 export function miniShare(
   rt: MiniRuntime,
   callbacks: boolean,

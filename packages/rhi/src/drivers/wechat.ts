@@ -1,7 +1,7 @@
 import type { CommunityActions, GrowthTaskKind, ShareLink } from '../contract.js';
 import { fail, ok } from '../result.js';
-import { completed, miniDriver, nativeButton, profileHandler, type MiniOptions } from '../minigame/runtime.js';
-import { inviteQuery, miniShare, openData } from '../minigame/features.js';
+import { completed, createNativeHotspots, miniDriver, nativeButton, profileHandler, type MiniOptions } from '../minigame/runtime.js';
+import { inviteQuery, miniShare, openData, openPrivacyContract } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
 import { highlightRanges, recorder } from '../minigame/recorder.js';
 
@@ -256,7 +256,7 @@ export function createWechatDriver(options: WechatOptions = {}) {
         community.gameClub = () =>
           completed(nativeButton(rt, 'createGameClubButton', { icon: 'green' }, { deferDestroyMs: NATIVE_DESTROY_DELAY_MS }));
       if (rt.has('openPrivacyContract'))
-        community.openPrivacy = () => completed(rt.call('openPrivacyContract'));
+        community.openPrivacy = () => openPrivacyContract(rt, 'wechat');
       if (rt.has('getGameRecorder') && rt.has('operateGameRecorderVideo'))
         Object.assign(
           handlers,
@@ -294,6 +294,7 @@ export function createWechatDriver(options: WechatOptions = {}) {
       return {
         handlers,
         community,
+        nativeHotspots: createNativeHotspots(rt, ['gameClub', 'feedback', 'profile']),
         studio: {
           platformKeys: ['wechat'],
           catalogMode: 'bundled-only',

@@ -115,6 +115,21 @@ export function toDesignPoint(clientX, clientY, layout, dpr) {
         y: Math.floor((clientY * dpr - layout.offY) / layout.scale),
     };
 }
+/** Inverts the pointer transform, retaining fractional logical pixels until the host rounds them. */
+export function fromDesignRect(rect, layout, dpr) {
+    const safeDpr = positiveFinite(dpr) ?? 1;
+    const left = (layout.offX + rect.x * layout.scale) / safeDpr;
+    const top = (layout.offY + rect.y * layout.scale) / safeDpr;
+    // An invalid origin must not turn into a clickable control at the viewport corner.
+    if (!Number.isFinite(left) || !Number.isFinite(top))
+        return { left: 0, top: 0, width: 0, height: 0 };
+    return {
+        left: Math.max(0, left),
+        top: Math.max(0, top),
+        width: cleanInset((rect.w * layout.scale) / safeDpr),
+        height: cleanInset((rect.h * layout.scale) / safeDpr),
+    };
+}
 /**
  * Normalizes a minigame `safeArea` rect into logical (CSS) four-sided insets.
  * Automatically detects hosts that mistakenly return physical pixels (e.g. high-DPR Android/iOS shells)

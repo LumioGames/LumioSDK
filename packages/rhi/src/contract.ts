@@ -37,6 +37,19 @@ export interface ViewportMetrics {
   readonly dpr: number;
   readonly insets: Insets;
 }
+export type NativeHotspotKind = 'gameClub' | 'feedback' | 'profile';
+/** Bounds of the visible canvas control in logical viewport pixels. */
+export interface NativeHotspotRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+export interface NativeHotspotSpec {
+  readonly kind: NativeHotspotKind;
+  readonly rect: NativeHotspotRect;
+  readonly onTrigger?: (result: Result<unknown>) => void;
+}
 export type StorageKind = 'local' | 'account' | 'memory' | 'unavailable';
 export type AudioInterruption = 'begin' | 'end';
 /** Runtime services exposed by every hub. Mutations report the native outcome through Result. */
@@ -500,6 +513,8 @@ export interface DriverContext {
 }
 export interface Connection {
   readonly handlers: Handlers;
+  readonly supportedNativeHotspots?: readonly NativeHotspotKind[];
+  readonly syncNativeHotspots?: (spots: readonly NativeHotspotSpec[]) => void;
   readonly storageKind?: StorageKind;
   readonly autoCloud?: boolean;
   prepare?(feature: Operation): Promise<Result<void>> | undefined;

@@ -6,3 +6,4 @@ export * from './hub.js';
 export * from './analytics.js';
 export * from './compose.js';
 export * from './viewport.js';
+export type { PrivacyContractFallback } from './minigame/runtime.js';

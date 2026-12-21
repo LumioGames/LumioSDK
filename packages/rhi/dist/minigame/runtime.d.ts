@@ -1,4 +1,4 @@
-import { type BoardQuery, type Connection, type Operation, type ViewHandle, type ViewportMetrics, type ShareLink, type ScoreExtra, type CommunityActions, type Driver, type DriverContext, type Handlers, type Identity, type MaybePromise, type UiHints } from '../contract.js';
+import { type BoardQuery, type Connection, type Operation, type ViewHandle, type ViewportMetrics, type ShareLink, type ScoreExtra, type CommunityActions, type Driver, type DriverContext, type Handlers, type Identity, type MaybePromise, type NativeHotspotKind, type NativeHotspotSpec, type UiHints } from '../contract.js';
 import { type RegionalAnalyticsOptions } from '../analytics.js';
 import { type Result } from '../result.js';
 export interface LaunchInfo {
@@ -22,6 +22,11 @@ export type BannerStyleResolver = (info: {
     readonly height: number;
     readonly win: ViewportMetrics;
 }) => Record<string, number> | undefined;
+export interface PrivacyContractFallback {
+    readonly title?: string;
+    readonly content?: string;
+    readonly confirmText?: string;
+}
 export interface MiniOptions {
     readonly namespace?: object;
     readonly uiHints?: Partial<UiHints>;
@@ -34,6 +39,8 @@ export interface MiniOptions {
         anchor?: 'center' | 'bottom';
         style?: Record<string, string | number>;
     };
+    /** Localized in-app summary when WeChat or Douyin cannot open the native privacy contract. */
+    readonly privacyContract?: PrivacyContractFallback | (() => PrivacyContractFallback);
     readonly analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
     readonly analyticsHeaders?: RegionalAnalyticsOptions['headers'];
     readonly encodeAnalytics?: RegionalAnalyticsOptions['encode'];
@@ -122,9 +129,15 @@ export interface NativeButtonBehavior {
 }
 export declare function nativeButton(rt: MiniRuntime, method: string, extra?: object, behavior?: NativeButtonBehavior): Promise<Result<UserInfoReply>>;
 export declare function profileHandler(rt: MiniRuntime, button: boolean, method?: string, args?: object): Handlers;
+/** Manage one transparent overlay per supported kind, independent of the temporary nativeButton prompt. */
+export declare function createNativeHotspots(rt: MiniRuntime, kinds: readonly NativeHotspotKind[]): {
+    supportedNativeHotspots: readonly NativeHotspotKind[];
+    syncNativeHotspots(spots: readonly NativeHotspotSpec[]): void;
+};
 export declare function miniDriver(id: string, namespace: string, options: MiniOptions, bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
+    nativeHotspots?: ReturnType<typeof createNativeHotspots>;
     resolveCommunity?: Connection['resolveCommunity'];
     studio?: Connection['studio'];
     describe?: Connection['describe'];

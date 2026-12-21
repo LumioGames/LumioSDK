@@ -13,6 +13,9 @@ import {
   type Handlers,
   type Identity,
   type MaybePromise,
+  type NativeHotspotKind,
+  type NativeHotspotRect,
+  type NativeHotspotSpec,
   type PlayerProfile,
   type UiHints,
 } from '../contract.js';
@@ -46,6 +49,11 @@ export type BannerStyleResolver = (info: {
   readonly height: number;
   readonly win: ViewportMetrics;
 }) => Record<string, number> | undefined;
+export interface PrivacyContractFallback {
+  readonly title?: string;
+  readonly content?: string;
+  readonly confirmText?: string;
+}
 export interface MiniOptions {
   readonly namespace?: object;
   readonly uiHints?: Partial<UiHints>;
@@ -54,6 +62,8 @@ export interface MiniOptions {
   readonly bannerStyle?: Record<string, number> | BannerStyleResolver;
   readonly onBannerLayout?: (info: BannerLayoutInfo) => void;
   readonly button?: { text?: string; anchor?: 'center' | 'bottom'; style?: Record<string, string | number> };
+  /** Localized in-app summary when WeChat or Douyin cannot open the native privacy contract. */
+  readonly privacyContract?: PrivacyContractFallback | (() => PrivacyContractFallback);
   readonly analyticsEndpoint?: RegionalAnalyticsOptions['endpoints'];
   readonly analyticsHeaders?: RegionalAnalyticsOptions['headers'];
   readonly encodeAnalytics?: RegionalAnalyticsOptions['encode'];
@@ -409,6 +419,27 @@ export function nativeButton(
     }
   });
 }
+function finishProfile(rt: MiniRuntime, reply?: UserInfoReply): Result<PlayerProfile> {
+  if (!reply?.userInfo?.nickName) return fail('platform.not_granted', reply?.errMsg);
+  const profile: PlayerProfile = {
+    nickname: reply.userInfo.nickName,
+    avatarUrl: reply.userInfo.avatarUrl || null,
+  };
+  rt.setIdentity({ ...rt.identity, profile });
+  return ok(profile);
+}
+
+async function authorizedUserInfo(
+  rt: MiniRuntime,
+  opts: object,
+  current?: () => boolean,
+): Promise<UserInfoReply | undefined> {
+  const setting = await rt.call<{ authSetting?: Record<string, boolean> }>('getSetting');
+  if (!setting.ok || setting.value?.authSetting?.['scope.userInfo'] !== true || (current && !current())) return;
+  const info = await rt.call<UserInfoReply>('getUserInfo', opts);
+  if (info.ok && info.value?.userInfo?.nickName) return info.value;
+}
+
 export function profileHandler(
   rt: MiniRuntime,
   button: boolean,
@@ -416,16 +447,6 @@ export function profileHandler(
   args: object = {},
 ): Handlers {
   if (!rt.has(method)) return {};
-  const finishProfile = (r: Result<UserInfoReply>): Result<PlayerProfile> => {
-    if (!r.ok) return r;
-    if (!r.value?.userInfo?.nickName) return fail('platform.not_granted', r.value?.errMsg);
-    const profile: PlayerProfile = {
-      nickname: r.value.userInfo.nickName,
-      avatarUrl: r.value.userInfo.avatarUrl || null,
-    };
-    rt.setIdentity({ ...rt.identity, profile });
-    return ok(profile);
-  };
   return {
     async profile() {
       const opts = { withCredentials: false, ...args };
@@ -442,18 +463,208 @@ export function profileHandler(
           }
         }
         if (rt.has('getSetting') && rt.has('getUserInfo')) {
-          const setting = await rt.call<{ authSetting?: Record<string, boolean> }>('getSetting');
-          if (setting.ok && setting.value?.authSetting?.['scope.userInfo'] === true) {
-            const info = await rt.call<UserInfoReply>('getUserInfo', opts);
-            if (info.ok && info.value?.userInfo?.nickName) return finishProfile(info);
-          }
+          const info = await authorizedUserInfo(rt, opts);
+          if (info) return finishProfile(rt, info);
         }
-        return finishProfile(await nativeButton(rt, method, opts));
       }
-      return finishProfile(await rt.call<UserInfoReply>(method, opts));
+      const r = await (button ? nativeButton(rt, method, opts) : rt.call<UserInfoReply>(method, opts));
+      return r.ok ? finishProfile(rt, r.value) : r;
     },
   };
 }
+
+const hotspotMethods = {
+  gameClub: 'createGameClubButton',
+  feedback: 'createFeedbackButton',
+  profile: 'createUserInfoButton',
+} as const;
+
+function createHotspotButton(rt: MiniRuntime, kind: NativeHotspotKind, bounds: NativeHotspotRect): Button {
+  return rt.invoke<Button>(hotspotMethods[kind], {
+    type: 'text',
+    text: '',
+    ...(kind === 'gameClub' && { icon: 'green' }),
+    ...(kind === 'profile' && { withCredentials: false }),
+    style: {
+      ...bounds,
+      backgroundColor: '',
+      borderColor: '',
+      borderWidth: 0,
+      borderRadius: 0,
+      color: '#00000000',
+      fontSize: 1,
+      lineHeight: bounds.height,
+      textAlign: 'center',
+    },
+  });
+}
+
+interface HotspotButton {
+  readonly button: Button;
+  readonly rect: NativeHotspotRect;
+  readonly tap: (reply: UserInfoReply) => void;
+  /** A new target on each show prevents late permission replies reaching another screen. */
+  target?: { onTrigger?: NativeHotspotSpec['onTrigger'] };
+}
+
+async function tapHotspot(rt: MiniRuntime, kind: NativeHotspotKind, entry: HotspotButton, reply?: UserInfoReply) {
+  const target = entry.target;
+  if (!target || rt.ctx.signal.aborted) return;
+  // Destroying either navigation button here can cancel the native page transition.
+  if (kind !== 'profile') return target.onTrigger?.(ok({ action: kind }));
+
+  const consent = rt.ctx.privacy;
+  const gated = consent && consent.policy.gatedScopes.includes('personal');
+  if (
+    !reply?.userInfo?.nickName &&
+    rt.has('requirePrivacyAuthorize') &&
+    (/privacy|104|not authorized/i.test(reply?.errMsg ?? '') || (gated && consent.status !== 'granted'))
+  ) {
+    const privacy = autoPromptPrivacy(rt.ctx, 'personal');
+    const priv = await (privacy ? privacy.request() : rt.call('requirePrivacyAuthorize'));
+    if (entry.target !== target) return;
+    if (!priv.ok) return target.onTrigger?.(fail('user.denied_privacy', priv.detail));
+    const info =
+      rt.has('getSetting') && rt.has('getUserInfo')
+        ? await authorizedUserInfo(rt, { withCredentials: false }, () => entry.target === target)
+        : undefined;
+    if (entry.target !== target) return;
+    if (!info)
+      return target.onTrigger?.(fail('platform.not_granted', reply?.errMsg ?? 'privacy_granted_retry_profile'));
+    reply = info;
+  }
+  const result = finishProfile(rt, reply);
+  if (result.ok && gated && consent.status !== 'granted') consent.restore('granted');
+  if (!rt.ctx.signal.aborted) target.onTrigger?.(result);
+}
+
+/** Manage one transparent overlay per supported kind, independent of the temporary nativeButton prompt. */
+export function createNativeHotspots(rt: MiniRuntime, kinds: readonly NativeHotspotKind[]) {
+  const supportedNativeHotspots = Object.freeze(kinds.filter((kind) => rt.has(hotspotMethods[kind])));
+  const buttons = new Map<NativeHotspotKind, HotspotButton>();
+  let generation = 0;
+  const destroy = (kind: NativeHotspotKind, entry: HotspotButton) => {
+    buttons.delete(kind);
+    entry.target = undefined;
+    try {
+      entry.button.offTap?.(entry.tap);
+    } catch {
+      // Always release the overlay even if the host already removed the listener.
+    }
+    try {
+      entry.button.destroy();
+    } catch {
+      // The native page may already have reclaimed it.
+    }
+  };
+  const hide = (kind: NativeHotspotKind, entry: HotspotButton, navigating = false) => {
+    const target = entry.target;
+    if (!target) return;
+    entry.target = undefined;
+    if (entry.button.hide) {
+      try {
+        entry.button.hide();
+        return;
+      } catch {
+        // A page switch must not leave an invisible touch interceptor behind.
+      }
+    }
+    if (navigating && kind !== 'profile') entry.target = target;
+    else destroy(kind, entry);
+  };
+  const sync = (kind: NativeHotspotKind, spot?: NativeHotspotSpec) => {
+    const entry = buttons.get(kind);
+    const rect = spot?.rect;
+    if (
+      !rect ||
+      !Number.isFinite(rect.left) || !Number.isFinite(rect.top) ||
+      !Number.isFinite(rect.width) || !Number.isFinite(rect.height) ||
+      rect.width <= 0 || rect.height <= 0
+    ) {
+      if (entry) hide(kind, entry);
+      return;
+    }
+    const left = Math.round(rect.left);
+    const top = Math.round(rect.top);
+    const width = Math.max(1, Math.round(rect.width));
+    const height = Math.max(1, Math.round(rect.height));
+    // Use the same pixel bounds for visibility and reuse, including at the window edges.
+    if (
+      left + width <= 0 || top + height <= 0 ||
+      (rt.metrics.width > 0 && left >= rt.metrics.width) ||
+      (rt.metrics.height > 0 && top >= rt.metrics.height)
+    ) {
+      if (entry) hide(kind, entry);
+      return;
+    }
+    if (entry) {
+      const old = entry.rect;
+      if (old.left === left && old.top === top && old.width === width && old.height === height) {
+        if (entry.target) {
+          entry.target.onTrigger = spot.onTrigger;
+          return;
+        }
+        if (entry.button.show) {
+          entry.target = { onTrigger: spot.onTrigger };
+          try {
+            entry.button.show();
+            return;
+          } catch {
+            // Recreate an overlay invalidated by the host while hidden.
+          }
+        }
+      }
+      // Some WeChat clients ignore changes to an existing button's style.
+      destroy(kind, entry);
+    }
+    const bounds = { left, top, width, height };
+    try {
+      const button = createHotspotButton(rt, kind, bounds);
+      const created: HotspotButton = {
+        button,
+        rect: bounds,
+        target: { onTrigger: spot.onTrigger },
+        tap: (reply) => tapHotspot(rt, kind, created, reply).catch((error) => globalThis.reportError?.(error)),
+      };
+      buttons.set(kind, created);
+      if (rt.ctx.signal.aborted) return destroy(kind, created);
+      button.onTap(created.tap);
+      if (created.target) button.show?.();
+    } catch (error) {
+      const failed = buttons.get(kind);
+      if (failed) destroy(kind, failed);
+      spot.onTrigger?.(mapError(error));
+    }
+  };
+  if (supportedNativeHotspots.length) {
+    rt.on('Hide', () => {
+      generation++;
+      for (const [kind, entry] of buttons) hide(kind, entry, true);
+    });
+    rt.ctx.onCleanup(() => {
+      for (const [kind, entry] of buttons) destroy(kind, entry);
+    });
+  }
+  return {
+    supportedNativeHotspots,
+    syncNativeHotspots(spots: readonly NativeHotspotSpec[]) {
+      const current = ++generation;
+      for (const kind of supportedNativeHotspots) {
+        // A synchronous native callback can clear the screen or dispose the hub mid-sync.
+        if (current !== generation || rt.ctx.signal.aborted) return;
+        let spot: NativeHotspotSpec | undefined;
+        for (const candidate of spots) {
+          if (candidate.kind === kind) {
+            spot = candidate;
+            break;
+          }
+        }
+        sync(kind, spot);
+      }
+    },
+  };
+}
+
 export function miniDriver(
   id: string,
   namespace: string,
@@ -461,6 +672,7 @@ export function miniDriver(
   bind: (rt: MiniRuntime) => {
     handlers: Handlers;
     community?: CommunityActions;
+    nativeHotspots?: ReturnType<typeof createNativeHotspots>;
     resolveCommunity?: Connection['resolveCommunity'];
     studio?: Connection['studio'];
     describe?: Connection['describe'];
@@ -486,7 +698,7 @@ export function miniDriver(
       const ns = options.namespace ?? Reflect.get(globalThis, namespace);
       if (!ns) throw new Error('platform.not_wired');
       const rt = new MiniRuntime(ns, ctx, options);
-      const { handlers, community = {}, resolveCommunity, studio, describe, gated = [] } = bind(rt);
+      const { handlers, community = {}, nativeHotspots, resolveCommunity, studio, describe, gated = [] } = bind(rt);
       if (rt.has('requirePrivacyAuthorize'))
         handlers['compliance.privacy'] ??= async () => {
           const r = await completed(rt.call('requirePrivacyAuthorize'));
@@ -578,6 +790,7 @@ export function miniDriver(
       return {
         handlers,
         community,
+        ...nativeHotspots,
         resolveCommunity,
         studio: studio ?? {
           platformKeys: [id],

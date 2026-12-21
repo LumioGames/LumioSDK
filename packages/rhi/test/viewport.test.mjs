@@ -5,6 +5,7 @@ import {
   computeSafeRect,
   createRhiHub,
   fitViewportCanvas,
+  fromDesignRect,
   mergeInsets,
   normalizeMinigameCapsuleBottom,
   normalizeMinigameSafeArea,
@@ -16,6 +17,46 @@ import { createCapacitorMobileDriver } from '@lumiogames/rhi/drivers/capacitor-m
 import { createHeyboxDriver } from '@lumiogames/rhi/drivers/heybox';
 import { createWechatDriver } from '@lumiogames/rhi/drivers/wechat';
 import { browser, start } from './runtime-fixture.mjs';
+
+test('fromDesignRect preserves subpixel bounds and inverts pointer mapping across orientations and DPR', () => {
+  const rect = { x: 15.5, y: 40.5, w: 63, h: 27 };
+  for (const dpr of [1, 2, 3]) {
+    for (const [width, height, insets, design] of [
+      [393, 852, { top: 94, right: 0, bottom: 34, left: 0 }, { w: 180, h: 320 }],
+      [852, 393, { top: 0, right: 59, bottom: 21, left: 59 }, { w: 320, h: 180 }],
+    ]) {
+      for (const scaling of ['contain', 'integer']) {
+        const layout = fitViewportCanvas({ width, height, dpr, insets }, design, { scaling });
+        const bounds = fromDesignRect(rect, layout, dpr);
+        assert.deepEqual(bounds, {
+          left: (layout.offX + rect.x * layout.scale) / dpr,
+          top: (layout.offY + rect.y * layout.scale) / dpr,
+          width: (rect.w * layout.scale) / dpr,
+          height: (rect.h * layout.scale) / dpr,
+        });
+        assert.deepEqual(toDesignPoint(bounds.left, bounds.top, layout, dpr), { x: 15, y: 40 });
+        assert.deepEqual(toDesignPoint(bounds.left + bounds.width, bounds.top + bounds.height, layout, dpr), {
+          x: 78,
+          y: 67,
+        });
+      }
+    }
+  }
+});
+
+test('fromDesignRect guards invalid DPR, non-finite results and negative dimensions', () => {
+  const layout = { offX: 3, offY: 7, scale: 2 };
+  for (const dpr of [0, -1, Infinity, NaN, undefined, '2']) {
+    assert.deepEqual(fromDesignRect({ x: 4, y: 5, w: 20, h: 10 }, layout, dpr),
+      { left: 11, top: 17, width: 40, height: 20 });
+  }
+  assert.deepEqual(fromDesignRect({ x: NaN, y: Infinity, w: 12, h: 5 }, layout, 2),
+    { left: 0, top: 0, width: 0, height: 0 });
+  assert.deepEqual(fromDesignRect({ x: 1, y: 2, w: -1, h: Number.MAX_VALUE }, layout, 2),
+    { left: 2.5, top: 5.5, width: 0, height: 0 });
+  assert.deepEqual(fromDesignRect({ x: 0, y: 0, w: 12, h: 5 }, { ...layout, scale: NaN }, 2),
+    { left: 0, top: 0, width: 0, height: 0 });
+});
 
 test('viewport fitter computes safe rects, integer/contain layouts, extraBottom and pointer round-trips', () => {
   assert.deepEqual(sanitizeInsets({ top: -4, right: Number.NaN, bottom: Infinity, left: 12 }), {
