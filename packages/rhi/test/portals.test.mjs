@@ -187,7 +187,7 @@ test('Heybox local never touches network; optional nickname, PC share, cancellat
     createHeyboxDriver(sdk, { window: b.window, inviteParam: 'inv', analyticsEndpoint: 'https://unused.example' }),
     { analytics: () => assert.fail() },
   );
-  assert.equal(h.viewport.metrics.insets.bottom, 57);
+  assert.equal(h.viewport.metrics.insets.bottom, 0);
   assert(!h.canUse('analytics.track'));
   assert.deepEqual(await h.share.shareLink({ inviteCode: 'x' }), ok('copied'));
   assert.deepEqual(calls.at(-1), { extra: { inv: 'x' } });

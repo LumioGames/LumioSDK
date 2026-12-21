@@ -1,4 +1,4 @@
-import { type Achievement, type BoardPage, type BoardQuery, type Driver, type Identity, type ImageSaveOutcome, type Json, type MaybePromise, type Orientation, type SaveSlot, type SaveWrite, type ScoreExtra, type ScoreReceipt, type ShareImage, type ShareOptions } from '../contract.js';
+import { type Achievement, type BoardPage, type BoardQuery, type Driver, type Identity, type ImageSaveOutcome, type Insets, type Json, type MaybePromise, type Orientation, type SaveSlot, type SaveWrite, type ScoreExtra, type ScoreReceipt, type ShareImage, type ShareOptions } from '../contract.js';
 import { type AdMobPlugin, type AdUnits, type PluginListener } from '../internal/mobile-ads.js';
 export type { AdMobPlugin } from '../internal/mobile-ads.js';
 /** Narrow plugin facade implemented by GameKit / Play Games v2. Saves retain native conflict snapshots. */
@@ -97,6 +97,11 @@ export interface MobilePlugins {
         addListener(event: 'change', listener: (e: {
             active: boolean;
         }) => void): MaybePromise<PluginListener>;
+    };
+    /** Optional native safe-area bridge reporting logical CSS-pixel insets directly from iOS UIKit / Android WindowInsets. */
+    SafeArea?: {
+        getInsets(): Promise<Partial<Insets>>;
+        addListener?(event: 'safeAreaChange', listener: (insets: Partial<Insets>) => void): MaybePromise<PluginListener>;
     };
     App?: {
         getState?(): Promise<{

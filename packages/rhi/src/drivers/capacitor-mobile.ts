@@ -6,6 +6,7 @@ import {
   type Driver,
   type Identity,
   type ImageSaveOutcome,
+  type Insets,
   type Json,
   type MaybePromise,
   type Orientation,
@@ -24,6 +25,7 @@ import { isValidHttpUrl } from '../internal/community.js';
 import { readSearchParams } from '../internal/studio.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, ok } from '../result.js';
+import { sanitizeInsets } from '../viewport.js';
 export type { AdMobPlugin } from '../internal/mobile-ads.js';
 
 /** Narrow plugin facade implemented by GameKit / Play Games v2. Saves retain native conflict snapshots. */
@@ -67,6 +69,14 @@ export interface MobilePlugins {
     getState(): Promise<{ active: boolean }>;
     setActive(o: { active: boolean }): Promise<{ active: boolean }>;
     addListener(event: 'change', listener: (e: { active: boolean }) => void): MaybePromise<PluginListener>;
+  };
+  /** Optional native safe-area bridge reporting logical CSS-pixel insets directly from iOS UIKit / Android WindowInsets. */
+  SafeArea?: {
+    getInsets(): Promise<Partial<Insets>>;
+    addListener?(
+      event: 'safeAreaChange',
+      listener: (insets: Partial<Insets>) => void,
+    ): MaybePromise<PluginListener>;
   };
   App?: {
     getState?(): Promise<{ isActive: boolean }>;
@@ -122,10 +132,39 @@ export function createCapacitorMobileDriver(options: CapacitorMobileOptions = {}
         }
       }
       let direction: Orientation | undefined;
+      let nativeInsets: Insets | null = null;
+      let refreshViewport: (() => void) | undefined;
+      const syncCssSafeAreaVars = (ins: Insets) => {
+        const style = win?.document?.documentElement?.style;
+        if (!style?.setProperty) return;
+        try {
+          style.setProperty('--safe-area-inset-top', `${ins.top}px`);
+          style.setProperty('--safe-area-inset-right', `${ins.right}px`);
+          style.setProperty('--safe-area-inset-bottom', `${ins.bottom}px`);
+          style.setProperty('--safe-area-inset-left', `${ins.left}px`);
+        } catch {
+          // ignore read-only test stubs
+        }
+      };
+      const applySafeArea = (raw: Partial<Insets> | null | undefined) => {
+        if (!raw || ctx.signal.aborted) return;
+        nativeInsets = sanitizeInsets(raw);
+        syncCssSafeAreaVars(nativeInsets);
+        refreshViewport?.();
+      };
+      const readNativeSafeArea = async () => {
+        if (!p?.SafeArea?.getInsets) return;
+        const current = await p.SafeArea.getInsets().catch(() => null);
+        if (current) applySafeArea(current);
+      };
       const handlers = browserRuntime(ctx, {
         window: win,
         locale: () => locale,
         orientation: () => direction,
+        nativeInsets: () => nativeInsets,
+        onRefreshReady: (refresh) => {
+          refreshViewport = refresh;
+        },
         fullscreen: !p.Fullscreen,
       });
       await language();
@@ -138,12 +177,20 @@ export function createCapacitorMobileDriver(options: CapacitorMobileOptions = {}
           void Promise.resolve(h.remove()).catch(() => {});
         });
       };
+      if (p.SafeArea) {
+        if (p.SafeArea.addListener) {
+          await observe(p.SafeArea.addListener('safeAreaChange', applySafeArea));
+        }
+        await readNativeSafeArea();
+      }
       if (p.ScreenOrientation) {
         const plugin = p.ScreenOrientation;
         const applyOrientation = ({ type }: { type: string }) => {
           if (!type.startsWith('landscape') && !type.startsWith('portrait')) return;
           direction = type.startsWith('landscape') ? 'landscape' : 'portrait';
           ctx.setOrientation(direction);
+          refreshViewport?.();
+          void readNativeSafeArea();
         };
         await observe(plugin.addListener('screenOrientationChange', applyOrientation));
         const initial = await plugin.orientation().catch(() => null);
@@ -178,7 +225,11 @@ export function createCapacitorMobileDriver(options: CapacitorMobileOptions = {}
             seen = true;
             ctx.setVisibility(e.isActive, 'app');
             ctx.setFocus(e.isActive);
-            if (e.isActive) void language();
+            if (e.isActive) {
+              void language();
+              refreshViewport?.();
+              void readNativeSafeArea();
+            }
           }),
         );
         const state = await p.App.getState?.();

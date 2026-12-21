@@ -22,6 +22,7 @@ import { createRegionalAnalytics, type RegionalAnalyticsOptions } from '../analy
 import { inviteQuery, album, inviteFromLaunch, launchParamsFrom } from './share.js';
 import { appendQueryToPath } from '../internal/studio.js';
 import { fail, mapError, ok, type Result } from '../result.js';
+import { normalizeMinigameCapsuleBottom, normalizeMinigameSafeArea } from '../viewport.js';
 
 export interface LaunchInfo {
   scene?: string | number;
@@ -179,16 +180,21 @@ export class MiniRuntime {
       height = resize?.windowHeight ?? info?.windowHeight;
     if (!width || !height) return;
     const safe = info?.safeArea;
-    const capsule = this.read<{ bottom: number }>('getMenuButtonBoundingClientRect');
+    const dpr = info?.pixelRatio || 1;
+    const capsule = this.read<{ top?: number; bottom?: number; left?: number; right?: number; width?: number; height?: number }>(
+      'getMenuButtonBoundingClientRect',
+    );
+    const normSafe = normalizeMinigameSafeArea(safe, width, height, dpr);
+    const capsuleBottom = normalizeMinigameCapsuleBottom(capsule, width, height, dpr, normSafe.top);
     this.metrics = {
       width,
       height,
-      dpr: info?.pixelRatio || 1,
+      dpr,
       insets: {
-        top: Math.max(safe?.top || 0, capsule?.bottom || 0),
-        bottom: safe ? height - safe.bottom : 0,
-        left: safe?.left || 0,
-        right: safe ? width - safe.right : 0,
+        top: Math.max(normSafe.top, capsuleBottom),
+        bottom: normSafe.bottom,
+        left: normSafe.left,
+        right: normSafe.right,
       },
     };
     this.ctx.setViewport(this.metrics);

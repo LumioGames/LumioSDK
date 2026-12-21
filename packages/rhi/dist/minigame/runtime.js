@@ -5,6 +5,7 @@ import { createRegionalAnalytics } from '../analytics.js';
 import { inviteQuery, album, inviteFromLaunch, launchParamsFrom } from './share.js';
 import { appendQueryToPath } from '../internal/studio.js';
 import { fail, mapError, ok } from '../result.js';
+import { normalizeMinigameCapsuleBottom, normalizeMinigameSafeArea } from '../viewport.js';
 export const miniErrors = {
     '1004': 'ad.no_fill',
     '21112': 'platform.not_wired',
@@ -87,16 +88,19 @@ export class MiniRuntime {
         if (!width || !height)
             return;
         const safe = info?.safeArea;
+        const dpr = info?.pixelRatio || 1;
         const capsule = this.read('getMenuButtonBoundingClientRect');
+        const normSafe = normalizeMinigameSafeArea(safe, width, height, dpr);
+        const capsuleBottom = normalizeMinigameCapsuleBottom(capsule, width, height, dpr, normSafe.top);
         this.metrics = {
             width,
             height,
-            dpr: info?.pixelRatio || 1,
+            dpr,
             insets: {
-                top: Math.max(safe?.top || 0, capsule?.bottom || 0),
-                bottom: safe ? height - safe.bottom : 0,
-                left: safe?.left || 0,
-                right: safe ? width - safe.right : 0,
+                top: Math.max(normSafe.top, capsuleBottom),
+                bottom: normSafe.bottom,
+                left: normSafe.left,
+                right: normSafe.right,
             },
         };
         this.ctx.setViewport(this.metrics);

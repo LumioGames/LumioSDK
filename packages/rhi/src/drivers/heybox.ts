@@ -80,6 +80,22 @@ export interface HeyboxSdk {
   device?: {
     vibrate?(o?: { type?: 'light' | 'medium' | 'heavy' } | Record<string, unknown>): Promise<unknown>;
   };
+  viewport?: {
+    getWindowInfo?(): Promise<{
+      pixelRatio?: number;
+      windowWidth?: number;
+      windowHeight?: number;
+      statusBarHeight?: number;
+      safeArea?: {
+        left?: number;
+        right?: number;
+        top?: number;
+        bottom?: number;
+        width?: number;
+        height?: number;
+      };
+    }>;
+  };
   on?: (event: string, handler: (...args: unknown[]) => void) => (() => void) | void;
   reportError?: (error: unknown, options?: { tags?: Readonly<Record<string, string>> }) => void;
   storage?: {
@@ -192,7 +208,69 @@ export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}):
         });
       }
       const win = options.window ?? globalThis.window;
-      const base = browserRuntime(ctx, { window: win, fullscreen: false, insets: { bottom: 57 } });
+      let nativeViewport = false;
+      const applyWindowInfo = (
+        raw:
+          | {
+              pixelRatio?: number;
+              windowWidth?: number;
+              windowHeight?: number;
+              statusBarHeight?: number;
+              safeArea?: { left?: number; right?: number; top?: number; bottom?: number };
+            }
+          | null
+          | undefined,
+      ) => {
+        if (!raw || ctx.signal.aborted) return;
+        const ww = typeof raw.windowWidth === 'number' && Number.isFinite(raw.windowWidth) && raw.windowWidth > 0 ? raw.windowWidth : 0;
+        const wh = typeof raw.windowHeight === 'number' && Number.isFinite(raw.windowHeight) && raw.windowHeight > 0 ? raw.windowHeight : 0;
+        if (!ww || !wh) return;
+        nativeViewport = true;
+        const sa = raw.safeArea;
+        const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+        const insets = sa
+          ? {
+              top: Math.max(0, Math.min(wh, num(sa.top, 0))),
+              left: Math.max(0, Math.min(ww, num(sa.left, 0))),
+              right: Math.max(0, Math.min(ww, ww - num(sa.right, ww))),
+              bottom: Math.max(0, Math.min(wh, wh - num(sa.bottom, wh))),
+            }
+          : {
+              top: typeof raw.statusBarHeight === 'number' && Number.isFinite(raw.statusBarHeight) && raw.statusBarHeight > 0 ? raw.statusBarHeight : 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+            };
+        ctx.setViewport({
+          width: ww,
+          height: wh,
+          dpr: typeof raw.pixelRatio === 'number' && Number.isFinite(raw.pixelRatio) && raw.pixelRatio > 0 ? raw.pixelRatio : win?.devicePixelRatio || 1,
+          insets,
+        });
+      };
+      const refreshHeyboxViewport = async () => {
+        if (!sdk.viewport?.getWindowInfo) return;
+        const res = await hb(() => sdk.viewport!.getWindowInfo!());
+        if (res.ok) applyWindowInfo(res.value);
+      };
+      // Never inject Heybox's 57px screenshot watermark footer as a permanent viewport bottom inset.
+      const base = browserRuntime(ctx, {
+        window: win,
+        fullscreen: false,
+        nativeViewport: () => nativeViewport,
+        onResize: () => {
+          if (sdk.viewport?.getWindowInfo) void refreshHeyboxViewport();
+        },
+      });
+      await refreshHeyboxViewport();
+      if (sdk.on && sdk.viewport?.getWindowInfo) {
+        try {
+          const offVp = sdk.on('viewport_change', (raw) => applyWindowInfo(raw as Parameters<typeof applyWindowInfo>[0]));
+          if (typeof offVp === 'function') ctx.onCleanup(offVp);
+        } catch {
+          // ignore if host stub does not support viewport_change
+        }
+      }
       if (options.mode !== 'server') {
         const initial = await hb(() => sdk.user.getInfo());
         if (initial.ok) apply(initial.value);

@@ -103,6 +103,22 @@ export interface HeyboxSdk {
             type?: 'light' | 'medium' | 'heavy';
         } | Record<string, unknown>): Promise<unknown>;
     };
+    viewport?: {
+        getWindowInfo?(): Promise<{
+            pixelRatio?: number;
+            windowWidth?: number;
+            windowHeight?: number;
+            statusBarHeight?: number;
+            safeArea?: {
+                left?: number;
+                right?: number;
+                top?: number;
+                bottom?: number;
+                width?: number;
+                height?: number;
+            };
+        }>;
+    };
     on?: (event: string, handler: (...args: unknown[]) => void) => (() => void) | void;
     reportError?: (error: unknown, options?: {
         tags?: Readonly<Record<string, string>>;

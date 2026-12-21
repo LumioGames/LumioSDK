@@ -7,6 +7,7 @@ import { isValidHttpUrl } from '../internal/community.js';
 import { readSearchParams } from '../internal/studio.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, ok } from '../result.js';
+import { sanitizeInsets } from '../viewport.js';
 export function createCapacitorMobileDriver(options = {}) {
     const cap = Reflect.get(globalThis, 'Capacitor');
     const platform = options.platform ?? cap?.getPlatform?.();
@@ -39,10 +40,44 @@ export function createCapacitorMobileDriver(options = {}) {
                 }
             }
             let direction;
+            let nativeInsets = null;
+            let refreshViewport;
+            const syncCssSafeAreaVars = (ins) => {
+                const style = win?.document?.documentElement?.style;
+                if (!style?.setProperty)
+                    return;
+                try {
+                    style.setProperty('--safe-area-inset-top', `${ins.top}px`);
+                    style.setProperty('--safe-area-inset-right', `${ins.right}px`);
+                    style.setProperty('--safe-area-inset-bottom', `${ins.bottom}px`);
+                    style.setProperty('--safe-area-inset-left', `${ins.left}px`);
+                }
+                catch {
+                    // ignore read-only test stubs
+                }
+            };
+            const applySafeArea = (raw) => {
+                if (!raw || ctx.signal.aborted)
+                    return;
+                nativeInsets = sanitizeInsets(raw);
+                syncCssSafeAreaVars(nativeInsets);
+                refreshViewport?.();
+            };
+            const readNativeSafeArea = async () => {
+                if (!p?.SafeArea?.getInsets)
+                    return;
+                const current = await p.SafeArea.getInsets().catch(() => null);
+                if (current)
+                    applySafeArea(current);
+            };
             const handlers = browserRuntime(ctx, {
                 window: win,
                 locale: () => locale,
                 orientation: () => direction,
+                nativeInsets: () => nativeInsets,
+                onRefreshReady: (refresh) => {
+                    refreshViewport = refresh;
+                },
                 fullscreen: !p.Fullscreen,
             });
             await language();
@@ -55,6 +90,12 @@ export function createCapacitorMobileDriver(options = {}) {
                     void Promise.resolve(h.remove()).catch(() => { });
                 });
             };
+            if (p.SafeArea) {
+                if (p.SafeArea.addListener) {
+                    await observe(p.SafeArea.addListener('safeAreaChange', applySafeArea));
+                }
+                await readNativeSafeArea();
+            }
             if (p.ScreenOrientation) {
                 const plugin = p.ScreenOrientation;
                 const applyOrientation = ({ type }) => {
@@ -62,6 +103,8 @@ export function createCapacitorMobileDriver(options = {}) {
                         return;
                     direction = type.startsWith('landscape') ? 'landscape' : 'portrait';
                     ctx.setOrientation(direction);
+                    refreshViewport?.();
+                    void readNativeSafeArea();
                 };
                 await observe(plugin.addListener('screenOrientationChange', applyOrientation));
                 const initial = await plugin.orientation().catch(() => null);
@@ -100,8 +143,11 @@ export function createCapacitorMobileDriver(options = {}) {
                     seen = true;
                     ctx.setVisibility(e.isActive, 'app');
                     ctx.setFocus(e.isActive);
-                    if (e.isActive)
+                    if (e.isActive) {
                         void language();
+                        refreshViewport?.();
+                        void readNativeSafeArea();
+                    }
                 }));
                 const state = await p.App.getState?.();
                 if (!seen && state)
