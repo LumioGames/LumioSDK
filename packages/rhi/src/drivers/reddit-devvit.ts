@@ -9,6 +9,7 @@ import {
   type Value,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import type { DevvitRequest } from '../internal/devvit-server.js';
 import { fail, mapError, ok, type Result } from '../result.js';
@@ -40,6 +41,7 @@ export function createRedditDevvitDriver(options: RedditDevvitOptions = {}): Dri
   const guest = memoryStorage();
   return {
     id: 'reddit-devvit',
+    privacyPolicy: noPrivacyGate,
     exclusive: true,
     nativeCommunityOnly: true,
     externalAnalytics: false,

@@ -1,5 +1,6 @@
 import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { fail, mapError, ok } from '../result.js';
 export { handleDevvitRequest, } from '../internal/devvit-server.js';
@@ -7,6 +8,7 @@ export function createRedditDevvitDriver(options = {}) {
     const guest = memoryStorage();
     return {
         id: 'reddit-devvit',
+        privacyPolicy: noPrivacyGate,
         exclusive: true,
         nativeCommunityOnly: true,
         externalAnalytics: false,

@@ -1,5 +1,6 @@
 import { embeddedHints, type CommunityActions, type Driver, type ShareImage, type Insets } from '../contract.js';
 import { browserRuntime, listen } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { localHandlers } from '../internal/local.js';
 import { storageHandlers } from '../internal/storage.js';
 import { fail, mapError, ok } from '../result.js';
@@ -66,6 +67,7 @@ const errors = {
 export function createXiaohongshuDriver(options: XiaohongshuOptions = {}): Driver {
   return {
     id: 'xiaohongshu',
+    privacyPolicy: noPrivacyGate,
     uiHints: embeddedHints,
     exclusive: true,
     nativeCommunityOnly: true,

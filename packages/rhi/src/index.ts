@@ -1,4 +1,5 @@
 export * from './contract.js';
+export { privacyScopeOfFeature } from './internal/privacy.js';
 export * from './result.js';
 export * from './reliability.js';
 export * from './hub.js';

@@ -10,6 +10,7 @@ import {
   type Json,
   type MaybePromise,
   type Orientation,
+  type PrivacyPolicyConfig,
   type SaveSlot,
   type SaveWrite,
   type ScoreExtra,
@@ -20,6 +21,7 @@ import {
 import { browserRuntime, listen } from '../internal/browser-runtime.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { mobileAds, type AdMobPlugin, type AdUnits, type PluginListener } from '../internal/mobile-ads.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { publicLink } from '../internal/share.js';
 import { isValidHttpUrl } from '../internal/community.js';
 import { readSearchParams } from '../internal/studio.js';
@@ -107,14 +109,18 @@ export function createCapacitorMobileDriver(options: CapacitorMobileOptions = {}
     | undefined;
   const platform = options.platform ?? cap?.getPlatform?.();
   const p = options.plugins ?? cap?.Plugins;
+  const privacyPolicy: PrivacyPolicyConfig = p?.AdMob
+    ? { mode: 'required', gatedScopes: ['ads'], autoPromptScopes: ['ads'], allowAccountProbeBeforeConsent: true }
+    : noPrivacyGate;
   const memory = memoryStorage();
   return {
     id: 'capacitor-mobile',
+    privacyPolicy,
     uiHints: {
       ...embeddedHints,
       shellControlsFullscreen: !p?.Fullscreen,
       allowsPopups: !!p?.Browser,
-      privacy: p?.AdMob ? 'required' : 'none',
+      privacy: privacyPolicy.mode,
     },
     async connect(ctx) {
       if (!p || (platform !== 'ios' && platform !== 'android')) throw new Error('platform.not_wired');

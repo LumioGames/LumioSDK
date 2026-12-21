@@ -15,6 +15,7 @@ import {
   type Operation,
   type Identity,
   type PlayerProfile,
+  type PrivacyPolicyConfig,
   type SaveSlot,
 } from '../contract.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
@@ -22,6 +23,7 @@ import { browserRuntime } from '../internal/browser-runtime.js';
 import { fail, ok, type FailureCode } from '../result.js';
 
 export interface SimOptions {
+  readonly privacyPolicy?: Partial<PrivacyPolicyConfig>;
   readonly playerId?: string;
   readonly signedIn?: boolean;
   readonly profile?: PlayerProfile;
@@ -42,6 +44,13 @@ export interface SimDriver extends Driver {
   setLocale(locale: string): void;
 }
 export function createSimDriver(options: SimOptions = {}): SimDriver {
+  const privacyPolicy: PrivacyPolicyConfig = {
+    mode: 'required',
+    gatedScopes: ['personal'],
+    autoPromptScopes: [],
+    allowAccountProbeBeforeConsent: false,
+    ...options.privacyPolicy,
+  };
   const storage = memoryStorage();
   const players = new Map<string, PlayerData>();
   const boards = new Map<string, Map<string, number>>();
@@ -62,7 +71,8 @@ export function createSimDriver(options: SimOptions = {}): SimDriver {
   };
   return {
     id: 'sim',
-    uiHints: { ...embeddedHints, privacy: 'required' },
+    privacyPolicy,
+    uiHints: { ...embeddedHints, privacy: privacyPolicy.mode },
     setSession,
     setLocale(next) {
       locale = next;

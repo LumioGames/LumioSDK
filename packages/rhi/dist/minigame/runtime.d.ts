@@ -129,6 +129,6 @@ export declare function miniDriver(id: string, namespace: string, options: MiniO
     studio?: Connection['studio'];
     describe?: Connection['describe'];
     gated?: readonly Operation[];
-}, hints?: Partial<UiHints>): Driver;
+}, { privacyPolicy, ...hints }?: Partial<UiHints> & Pick<Driver, 'privacyPolicy'>): Driver;
 export declare function completed<T>(pending: Promise<Result<T>>): Promise<Result<void>>;
 export {};

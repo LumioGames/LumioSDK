@@ -15,6 +15,7 @@ import {
   type UiHints,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { isValidHttpUrl } from '../internal/community.js';
 import { fail, mapError, ok, type Result } from '../result.js';
@@ -88,6 +89,7 @@ function result<T>(r: Reply<T>): Result<T> {
 export function createSteamDriver(bridge: SteamBridge, hints: Partial<UiHints> = {}): Driver {
   return {
     id: 'steam',
+    privacyPolicy: hints.privacy ? { mode: hints.privacy } : noPrivacyGate,
     uiHints: { ...embeddedHints, shellControlsFullscreen: false, allowsPopups: true, ...hints },
     async connect(ctx) {
       const status = await Promise.resolve()

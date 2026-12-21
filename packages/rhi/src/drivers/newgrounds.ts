@@ -44,6 +44,7 @@ export function createNewgroundsDriver(options: NewgroundsOptions): Driver {
   return {
     id: 'newgrounds',
     privacyForExternalAnalytics: true,
+    privacyPolicy: { gatedScopes: ['analytics'], autoPromptScopes: [], allowAccountProbeBeforeConsent: true },
     uiHints: { ...embeddedHints, allowsPopups: topLevel },
     async connect(ctx) {
       if (!options.appId) throw new Error('platform.not_wired');

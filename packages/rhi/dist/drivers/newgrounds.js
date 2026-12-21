@@ -14,6 +14,7 @@ export function createNewgroundsDriver(options) {
     return {
         id: 'newgrounds',
         privacyForExternalAnalytics: true,
+        privacyPolicy: { gatedScopes: ['analytics'], autoPromptScopes: [], allowAccountProbeBeforeConsent: true },
         uiHints: { ...embeddedHints, allowsPopups: topLevel },
         async connect(ctx) {
             if (!options.appId)

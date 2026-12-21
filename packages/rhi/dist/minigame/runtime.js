@@ -1,5 +1,6 @@
 import { embeddedHints, } from '../contract.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
+import { autoPromptPrivacy } from '../internal/privacy.js';
 import { emptyViewport } from '../internal/runtime-state.js';
 import { createRegionalAnalytics } from '../analytics.js';
 import { inviteQuery, album, inviteFromLaunch, launchParamsFrom } from './share.js';
@@ -177,7 +178,12 @@ export class MiniRuntime {
         if (!r.ok)
             return r;
         const signedIn = this.loginSuccess?.(r.value) ?? (r.value.isLogin !== false && (!!r.value.code || r.value.isLogin === true));
-        const identity = (await this.options.resolveLogin?.(r.value)) ?? { signedIn, playerId: null };
+        // A profile gesture can finish while the deferred, code-only login is still in flight.
+        const identity = (await this.options.resolveLogin?.(r.value)) ?? {
+            signedIn,
+            playerId: null,
+            ...(signedIn && this.identity.profile && { profile: this.identity.profile }),
+        };
         if (this.ctx.signal.aborted)
             return fail('session.disposed');
         this.setIdentity(identity);
@@ -319,7 +325,8 @@ export function profileHandler(rt, button, method = button ? 'createUserInfoButt
             const opts = { withCredentials: false, ...args };
             if (button) {
                 if (rt.has('requirePrivacyAuthorize')) {
-                    const priv = await rt.call('requirePrivacyAuthorize');
+                    const privacy = autoPromptPrivacy(rt.ctx, 'personal');
+                    const priv = await (privacy ? privacy.request() : rt.call('requirePrivacyAuthorize'));
                     if (!priv.ok) {
                         const denied = priv.code === 'user.cancel' ||
                             priv.code === 'platform.not_granted' ||
@@ -341,17 +348,21 @@ export function profileHandler(rt, button, method = button ? 'createUserInfoButt
         },
     };
 }
-export function miniDriver(id, namespace, options, bind, hints = {}) {
+export function miniDriver(id, namespace, options, bind, { privacyPolicy, ...hints } = {}) {
     const host = options.namespace ?? Reflect.get(globalThis, namespace);
     const nativePrivacy = host && typeof Reflect.get(host, 'requirePrivacyAuthorize') === 'function';
+    const uiHints = {
+        ...embeddedHints,
+        ...(privacyPolicy?.mode && { privacy: privacyPolicy.mode }),
+        ...hints,
+        ...options.uiHints,
+        // A shared host shim may expose this method even on a driver with its own policy.
+        ...(nativePrivacy && { privacy: privacyPolicy?.mode ?? 'platform' }),
+    };
     return {
         id,
-        uiHints: {
-            ...embeddedHints,
-            ...hints,
-            ...options.uiHints,
-            ...(nativePrivacy && { privacy: 'platform' }),
-        },
+        privacyPolicy: privacyPolicy && { ...privacyPolicy, mode: uiHints.privacy },
+        uiHints,
         async connect(ctx) {
             const ns = options.namespace ?? Reflect.get(globalThis, namespace);
             if (!ns)
@@ -368,8 +379,13 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
                         ? { ...r, code: 'user.denied_privacy' }
                         : r;
                 };
-            if (rt.has('login'))
-                void rt.login();
+            // Protected operations still enter the existing login flight on demand.
+            if (rt.has('login')) {
+                if (ctx.privacy)
+                    ctx.privacy.whenAccountProbeAllowed(() => void rt.login());
+                else if (privacyPolicy?.allowAccountProbeBeforeConsent !== false)
+                    void rt.login();
+            }
             const sync = rt.has('getStorageSync') && rt.has('setStorageSync');
             const marker = '\u001erhi:';
             Object.assign(handlers, localHandlers(sync
@@ -446,7 +462,17 @@ export function miniDriver(id, namespace, options, bind, hints = {}) {
                     allowRemoteCatalog: false,
                 },
                 storageKind: sync ? 'local' : 'memory',
-                prepare: (f) => (gated.includes(f) && !rt.identity.signedIn ? rt.login() : undefined),
+                prepare: (feature) => {
+                    if (!gated.includes(feature))
+                        return;
+                    // Hosts that require login before reading a profile can prompt on this gesture.
+                    if (feature === 'profile' && handlers['compliance.privacy']) {
+                        const privacy = autoPromptPrivacy(ctx, 'personal');
+                        if (privacy && (privacy.status !== 'granted' || !rt.identity.signedIn))
+                            return privacy.request().then((result) => (result.ok ? rt.login() : result));
+                    }
+                    return rt.identity.signedIn ? undefined : rt.login();
+                },
                 describe: (f, q) => describe?.(f, q) ??
                     (f === 'profile' && handlers.profile && !rt.identity.profile ? { state: 'need_consent' } : undefined),
             };

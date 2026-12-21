@@ -3,6 +3,13 @@ import { localHandlers, memoryStorage } from '../internal/local.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
 import { fail, ok } from '../result.js';
 export function createSimDriver(options = {}) {
+    const privacyPolicy = {
+        mode: 'required',
+        gatedScopes: ['personal'],
+        autoPromptScopes: [],
+        allowAccountProbeBeforeConsent: false,
+        ...options.privacyPolicy,
+    };
     const storage = memoryStorage();
     const players = new Map();
     const boards = new Map();
@@ -24,7 +31,8 @@ export function createSimDriver(options = {}) {
     };
     return {
         id: 'sim',
-        uiHints: { ...embeddedHints, privacy: 'required' },
+        privacyPolicy,
+        uiHints: { ...embeddedHints, privacy: privacyPolicy.mode },
         setSession,
         setLocale(next) {
             locale = next;

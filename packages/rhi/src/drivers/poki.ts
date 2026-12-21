@@ -1,5 +1,6 @@
 import { embeddedHints, type Driver, type Handlers, type ShareOptions } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { shellPrivacy } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, copyLink, inviteFrom } from '../internal/share.js';
 import { gameplay } from '../internal/gameplay.js';
@@ -23,6 +24,7 @@ export interface PokiOptions extends ShareOptions {
 export function createPokiDriver(options: PokiOptions = {}): Driver {
   return {
     id: 'poki',
+    privacyPolicy: shellPrivacy,
     nativeCommunityOnly: true,
     uiHints: { ...embeddedHints, shellHandlesPrivacy: true },
     externalAnalytics: false,

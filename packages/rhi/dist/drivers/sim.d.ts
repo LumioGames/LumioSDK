@@ -1,6 +1,7 @@
-import { type Driver, type Feature, type Friend, type Identity, type PlayerProfile } from '../contract.js';
+import { type Driver, type Feature, type Friend, type Identity, type PlayerProfile, type PrivacyPolicyConfig } from '../contract.js';
 import { type FailureCode } from '../result.js';
 export interface SimOptions {
+    readonly privacyPolicy?: Partial<PrivacyPolicyConfig>;
     readonly playerId?: string;
     readonly signedIn?: boolean;
     readonly profile?: PlayerProfile;

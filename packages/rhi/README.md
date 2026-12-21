@@ -33,7 +33,7 @@ Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.
 
 | 入口 | 用途 |
 | --- | --- |
-| `@lumiogames/rhi` | `createRhiHub`、`composeDrivers`、`createRegionalAnalytics`、`RhiRuntime`、`Driver`、`Result<T>`、中间件、`SerialQueue`、`SaveCoalescer`、`ChatDraft`、`ChatTimeline` |
+| `@lumiogames/rhi` | `createRhiHub`、`privacyScopeOfFeature`、`composeDrivers`、`createRegionalAnalytics`、`RhiRuntime`、`Driver`、`Result<T>`、中间件、`SerialQueue`、`SaveCoalescer`、`ChatDraft`、`ChatTimeline` |
 | `@lumiogames/rhi/drivers/<id>` | 生产驱动 `lumio`、`web`、`wechat`、`douyin`、`taptap`、`bilibili-mini`、`bilibili-toy`、`heybox`、`steam`、`crazygames`、`poki`、`newgrounds`、`xiaohongshu`、`reddit-devvit`、`capacitor-mobile` |
 | `@lumiogames/rhi/drivers/sim` | 显式选择的本地内存驱动，支持账号切换和故障注入 |
 | `@lumiogames/rhi/minigame` | wx-like 命名空间、原生回调、生命周期、广告、录屏和开放数据域适配 |
@@ -47,6 +47,16 @@ Lumio 默认使用手动加载模式。游戏完成首帧后调用 `hub.loading.
 - `leaderboard.submit(board,score,extra?)` 支持附加数据，`describe('leaderboard.query',q)` 可探测查询组合。`openView` 返回原生或共享画布句柄。录屏可设置时长、调用 `mark(kind)` 并带邀请码分享。
 - 历史 KV 云档保留 revision，自定义格式可用 `decodeLegacyEnvelope` 转换。`composeDrivers` 为允许的主驱动补充能力。`createRegionalAnalytics` 按地区分流并维护每个 endpoint 的 Umami 缓存。
 - 小红书按版本和白名单开放能力。Reddit 服务端将同源 POST 接至 `handleDevvitRequest`。移动端注入 `MobilePlugins`，桌面注入 `SteamBridge`。接口映射、接线示例及隐私配置见[跨平台接入指南](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md)。
+
+## 按能力域处理隐私
+
+驱动声明隐私范围，创建 Hub 后即可读取冻结的 `hub.privacy.policy`。游戏按能力决定入口，避免用启动方式、平台名或全局同意态拦截所有功能。微信和抖音的原生广告、匿名统计可在首次进入时使用。移动端接入 AdMob 后，首次展示广告时由驱动处理授权。
+
+- 用 `hub.privacy.scopeOf(feature)` 查看所属域，`isScopeGated(scope)` 查询策略，`isScopeAllowed(scope)` 和 `isFeatureAllowed(feature)` 查询当前同意态是否放行。平台接线、登录和原生权限仍看 `hub.describe(feature)`。
+- 游戏可通过 `hub.privacy.restore('granted' | 'denied' | 'unknown')` 同步当前玩家已存储的决定。玩家点击授权时调用 `await hub.privacy.request()`，检查返回的 `Result`。旧接口 `hub.compliance.privacy()` 使用相同状态。用 `hub.onChange` 刷新界面。
+- 静默读档先检查 `hub.privacy.consented || hub.privacy.policy.allowAccountProbeBeforeConsent`。资料按钮使用 `hub.canRequest('profile')`，广告入口使用 `hub.canUse('ads.rewarded')`，保留可按需授权的入口。
+
+各驱动的默认范围、授权流程和迁移示例见[隐私策略与同意态](https://github.com/LumioGames/LumioSDK/blob/main/docs/04-rhi-cross-platform.md#隐私策略与同意态)。
 
 ## 工作室任务领取记录
 

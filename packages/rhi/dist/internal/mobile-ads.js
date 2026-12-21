@@ -11,7 +11,12 @@ const AD_ERROR_MAP = {
 const PRELOAD_TTL_MS = 50 * 60_000;
 export async function mobileAds(ctx, ads, units, tracking) {
     let consent = false;
+    let initialized = false;
+    let retryExplicitly = false;
     let asking;
+    let prompt;
+    const privacy = ctx.privacy;
+    const canDisplay = () => consent && (!privacy?.policy.gatedScopes.includes('ads') || privacy.status === 'granted');
     const slots = {};
     function isFresh(slot) {
         const age = slot.readyAt === null ? Infinity : Date.now() - slot.readyAt;
@@ -57,14 +62,16 @@ export async function mobileAds(ctx, ads, units, tracking) {
             return;
         slot.timer = setTimeout(() => {
             slot.timer = null;
-            if (ctx.signal.aborted || !consent || isFresh(slot) || slot.pending)
+            if (ctx.signal.aborted || !canDisplay() || isFresh(slot) || slot.pending)
                 return;
             void prepare(kind).catch(() => { });
         }, 0);
     }
     async function authorize() {
-        if (consent)
+        if (canDisplay())
             return ok(undefined);
+        consent = false;
+        retryExplicitly = false;
         const info = await ads.requestConsentInfo();
         if (ctx.signal.aborted)
             return fail('session.disposed');
@@ -85,19 +92,41 @@ export async function mobileAds(ctx, ads, units, tracking) {
         }
         if (ctx.signal.aborted)
             return fail('session.disposed');
-        await ads.initialize?.();
+        if (!initialized)
+            await ads.initialize?.();
         if (ctx.signal.aborted)
             return fail('session.disposed');
+        initialized = true;
         consent = true;
         schedulePreload('rewarded');
         schedulePreload('interstitial');
         return ok(undefined);
     }
     const handlers = {
-        'compliance.privacy': () => (asking ??= authorize().finally(() => {
+        'compliance.privacy': () => (asking ??= authorize()
+            .catch((error) => {
+            // An explicit preflight failure needs an explicit retry. A failed automatic
+            // preflight can retry at the next placement unless the player declined.
+            retryExplicitly = !prompt;
+            return mapError(error);
+        })
+            .finally(() => {
             asking = undefined;
         })),
     };
+    // Concurrent placements share both the native check and the Hub's consent update.
+    async function requestForDisplay() {
+        if (!privacy?.policy.autoPromptScopes.includes('ads') || privacy.status === 'denied' || retryExplicitly)
+            return fail('user.denied_privacy');
+        const result = await (prompt ??= privacy.request().finally(() => {
+            prompt = undefined;
+        }));
+        if (!result.ok)
+            return result;
+        if (ctx.signal.aborted)
+            return fail('session.disposed');
+        return canDisplay() ? ok(undefined) : fail('user.denied_privacy');
+    }
     let busy = false;
     let presenting;
     ctx.onCleanup(() => {
@@ -124,8 +153,11 @@ export async function mobileAds(ctx, ads, units, tracking) {
         });
     }
     const show = async (kind) => {
-        if (!consent)
-            return fail('user.denied_privacy');
+        if (!canDisplay()) {
+            const authorized = await requestForDisplay();
+            if (!authorized.ok)
+                return authorized;
+        }
         if (busy)
             return fail('ad.not_ready');
         const slot = slots[kind];
@@ -138,6 +170,8 @@ export async function mobileAds(ctx, ads, units, tracking) {
                 await prepare(kind);
                 if (ctx.signal.aborted)
                     return fail('session.disposed');
+                if (!canDisplay())
+                    return fail('user.denied_privacy');
                 slot.readyAt = null;
                 try {
                     const result = await present(kind);
@@ -237,8 +271,11 @@ export async function mobileAds(ctx, ads, units, tracking) {
                 void ads.removeBanner().catch(() => { });
         });
         handlers['ads.banner'] = async (visible) => {
-            if (visible && !consent)
-                return fail('user.denied_privacy');
+            if (visible && !canDisplay()) {
+                const authorized = await requestForDisplay();
+                if (!authorized.ok)
+                    return authorized;
+            }
             if (visible)
                 await ads.showBanner({ adId: units.banner, position: 'BOTTOM_CENTER', adSize: 'ADAPTIVE_BANNER' });
             else

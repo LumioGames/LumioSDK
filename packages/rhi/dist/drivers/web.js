@@ -1,5 +1,6 @@
 import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate, shellPrivacy } from '../internal/privacy.js';
 import { allowsDownload, downloadHandler } from '../internal/download.js';
 import { browserStorage, browserStorageKind, localHandlers, memoryStorage } from '../internal/local.js';
 import { clipboard, copyLink, inviteFrom, publicLink } from '../internal/share.js';
@@ -21,6 +22,7 @@ export function createWebDriver(options = {}) {
     };
     return {
         id: 'web',
+        privacyPolicy: shell ? shellPrivacy : hints.privacy ? { mode: hints.privacy } : noPrivacyGate,
         uiHints: shell ? { ...embeddedHints, shellHandlesPrivacy: true } : hints,
         exclusive: shell,
         nativeCommunityOnly: shell,

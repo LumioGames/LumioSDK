@@ -139,6 +139,13 @@ export function createTaptapDriver(options: TaptapOptions = {}) {
             : undefined,
       };
     },
-    { privacy: 'required' },
+    {
+      privacyPolicy: {
+        mode: 'required',
+        gatedScopes: ['personal'],
+        autoPromptScopes: [],
+        allowAccountProbeBeforeConsent: false,
+      },
+    },
   );
 }

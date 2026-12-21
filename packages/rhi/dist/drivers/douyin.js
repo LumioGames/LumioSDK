@@ -1,3 +1,4 @@
+import { autoPromptPrivacy } from '../internal/privacy.js';
 import { completed, miniDriver, profileHandler } from '../minigame/runtime.js';
 import { inviteQuery, miniShare, sidebar } from '../minigame/features.js';
 import { rewardedAds, interstitialAds, bannerAds } from '../minigame/ads.js';
@@ -48,18 +49,22 @@ export function createDouyinDriver(options = {}) {
         const profileTriggersPrivacy = !rt.has('requirePrivacyAuthorize') && rt.has('onNeedPrivacyAuthorization') && rt.has('getUserProfile');
         if (profileTriggersPrivacy)
             handlers.profile = async () => {
+                const privacy = autoPromptPrivacy(rt.ctx, 'personal');
                 const r = await rt.call('getUserProfile', {
                     desc: options.button?.text ?? '显示玩家昵称和头像',
                 });
-                if (!r.ok)
-                    return /privacy.*(denied|not authorized)|隐私.*拒绝/i.test(r.detail ?? '')
-                        ? { ...r, code: 'user.denied_privacy' }
-                        : r;
+                if (!r.ok) {
+                    if (!/privacy.*(denied|not authorized)|隐私.*拒绝/i.test(r.detail ?? ''))
+                        return r;
+                    privacy?.restore('denied');
+                    return { ...r, code: 'user.denied_privacy' };
+                }
                 if (!r.value.userInfo?.nickName)
                     return fail('platform.not_granted');
                 const verified = await rt.beforeLogin();
                 if (!verified.ok)
                     return verified;
+                privacy?.restore('granted');
                 const login = await rt.login();
                 if (!login.ok)
                     return login;
@@ -238,5 +243,13 @@ export function createDouyinDriver(options = {}) {
                 ? ['leaderboard.submit', 'leaderboard.openView']
                 : ['profile', 'leaderboard.submit', 'leaderboard.openView'],
         };
-    }, { privacy: 'platform', homeProminent: true });
+    }, {
+        homeProminent: true,
+        privacyPolicy: {
+            mode: 'platform',
+            gatedScopes: ['personal'],
+            autoPromptScopes: ['personal'],
+            allowAccountProbeBeforeConsent: false,
+        },
+    });
 }

@@ -96,5 +96,12 @@ export function createTaptapDriver(options = {}) {
                 ? { state: 'not_wired' }
                 : undefined,
         };
-    }, { privacy: 'required' });
+    }, {
+        privacyPolicy: {
+            mode: 'required',
+            gatedScopes: ['personal'],
+            autoPromptScopes: [],
+            allowAccountProbeBeforeConsent: false,
+        },
+    });
 }

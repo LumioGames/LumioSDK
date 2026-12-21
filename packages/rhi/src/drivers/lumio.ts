@@ -12,6 +12,7 @@ import {
   type SaveWrite,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { shellPrivacy } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { allowsDownload, downloadHandler, type SaveImage } from '../internal/download.js';
 import { clipboard, inviteFrom, type CopyText } from '../internal/share.js';
@@ -136,6 +137,7 @@ export function createLumioDriver(options: LumioOptions = {}): Driver {
   const downloads = options.allowsDownloads !== false && allowsDownload(win, options.allowsDownloads ?? !!win);
   return {
     id: 'lumio',
+    privacyPolicy: shellPrivacy,
     exclusive: true,
     uiHints: {
       ...embeddedHints,

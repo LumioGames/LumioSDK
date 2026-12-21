@@ -326,6 +326,13 @@ export function createWechatDriver(options: WechatOptions = {}) {
         },
       };
     },
-    { privacy: 'platform' },
+    {
+      privacyPolicy: {
+        mode: 'platform',
+        gatedScopes: ['personal'],
+        autoPromptScopes: ['personal'],
+        allowAccountProbeBeforeConsent: false,
+      },
+    },
   );
 }

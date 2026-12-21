@@ -23,5 +23,12 @@ export function createBilibiliMiniDriver(options = {}) {
             },
             gated: ['profile', 'leaderboard.submit', 'leaderboard.openView'],
         };
-    }, { privacy: 'required' });
+    }, {
+        privacyPolicy: {
+            mode: 'required',
+            gatedScopes: ['personal'],
+            autoPromptScopes: [],
+            allowAccountProbeBeforeConsent: false,
+        },
+    });
 }

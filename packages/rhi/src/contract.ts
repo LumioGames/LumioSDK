@@ -11,6 +11,18 @@ export interface Capability {
 }
 export type Region = 'cn' | 'global' | 'overseas';
 export type PrivacyPolicy = 'platform' | 'required' | 'none';
+export type PrivacyScope = 'personal' | 'ads' | 'analytics';
+export type PrivacyStatus = 'not_required' | 'unknown' | 'granted' | 'denied';
+export interface PrivacyPolicyConfig {
+  /** 'none' needs no prompt, 'platform' uses native consent, 'required' needs a presenter or consent SDK. */
+  readonly mode: PrivacyPolicy;
+  /** Scopes that require consent on this platform. */
+  readonly gatedScopes: readonly PrivacyScope[];
+  /** Scopes whose driver can request native consent on demand. */
+  readonly autoPromptScopes: readonly PrivacyScope[];
+  /** Whether the game may silently probe an account or read a platform save before consent. */
+  readonly allowAccountProbeBeforeConsent: boolean;
+}
 export type Orientation = 'portrait' | 'landscape';
 export interface Insets {
   readonly top: number;
@@ -458,6 +470,16 @@ export interface DriverSignal {
 }
 export interface DriverContext {
   readonly region?: Region;
+  /** Effective hub policy for native preflight checks and on-demand authorization. */
+  readonly privacy?: {
+    readonly policy: PrivacyPolicyConfig;
+    readonly status: PrivacyStatus;
+    request(): Promise<Result<void>>;
+    /** Report a native privacy decision obtained during a player gesture. */
+    restore(status: 'granted' | 'denied'): void;
+    /** Run a startup account check once the policy permits it, within this connection. */
+    whenAccountProbeAllowed(probe: () => void): void;
+  };
   setViewport(metrics: ViewportMetrics, orientation?: Orientation): void;
   setOrientation(orientation: Orientation): void;
   setFullscreen(active: boolean): void;
@@ -495,6 +517,7 @@ export interface Driver {
   readonly nativeCommunityOnly?: boolean;
   readonly externalAnalytics?: boolean;
   readonly privacyForExternalAnalytics?: boolean;
+  readonly privacyPolicy?: Partial<PrivacyPolicyConfig>;
   readonly uiHints: UiHints;
   connect(context: DriverContext): MaybePromise<Connection>;
 }

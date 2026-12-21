@@ -1,6 +1,7 @@
 import { connectLumioFromLaunch } from '@lumiogames/sdk';
 import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { shellPrivacy } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { allowsDownload, downloadHandler } from '../internal/download.js';
 import { clipboard, inviteFrom } from '../internal/share.js';
@@ -85,6 +86,7 @@ export function createLumioDriver(options = {}) {
     const downloads = options.allowsDownloads !== false && allowsDownload(win, options.allowsDownloads ?? !!win);
     return {
         id: 'lumio',
+        privacyPolicy: shellPrivacy,
         exclusive: true,
         uiHints: {
             ...embeddedHints,

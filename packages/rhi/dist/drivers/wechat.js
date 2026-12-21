@@ -280,5 +280,12 @@ export function createWechatDriver(options = {}) {
                 return { state: 'off', reason: 'WeChat restricts off-platform traffic diversion' };
             },
         };
-    }, { privacy: 'platform' });
+    }, {
+        privacyPolicy: {
+            mode: 'platform',
+            gatedScopes: ['personal'],
+            autoPromptScopes: ['personal'],
+            allowAccountProbeBeforeConsent: false,
+        },
+    });
 }

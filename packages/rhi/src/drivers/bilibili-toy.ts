@@ -12,6 +12,7 @@ import {
   type StudioProfile,
 } from '../contract.js';
 import { browserRuntime, listen } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, inviteFrom, type CopyText } from '../internal/share.js';
 import { storageHandlers } from '../internal/storage.js';
@@ -191,6 +192,7 @@ export function createBilibiliToyDriver(options: ToyOptions = {}): Driver {
   const topLevel = !!win && win.top === win;
   return {
     id: 'bilibili-toy',
+    privacyPolicy: noPrivacyGate,
     uiHints: { ...embeddedHints, allowsPopups: topLevel },
     async connect(ctx) {
       const sdk: ToySdk | undefined = options.sdk ?? Reflect.get(globalThis, 'toy');

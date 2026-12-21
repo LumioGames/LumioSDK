@@ -41,6 +41,53 @@ export const hub = createRhiHub(createLumioDriver({ nativeAnalytics: true }), {
 
 Lumio 将已声明且尚未授权的 `identity.profile` 映射为 `need_consent`。查看资料用 `hub.profile.get()`，主动刷新用 `hub.profile.refresh()`，授权必须在玩家操作时调用 `requestProfile()`。只有授权投影才能更新昵称和头像，拒绝和换号会清掉缓存；短期授权只保留在会话中并设过期上限。头像服务不可用但已有昵称授权时可单独使用昵称。RHI 默认沿用底层连接预算。如需缩短启动等待，可传 `connectTimeoutMs` 单独限制握手；迟到的连接会被释放。冻结版 2.11.2 对普通桥接请求有 15 秒上限，资料授权超时返回 `net.timeout`，玩家可以重新发起。
 
+## 隐私策略与同意态
+
+驱动通过 `Driver.privacyPolicy` 声明隐私范围，Hub 在创建时合并 `HubOptions.privacyPolicy` 的逐项覆盖并冻结结果。旧的 `hub.uiHints.privacy` 始终等于 `hub.privacy.policy.mode`。游戏按能力开放入口，无需为直达游戏、广告或第三方统计维护平台分支。
+
+| 驱动或配置 | `mode` | `gatedScopes` | `autoPromptScopes` | 同意前可静默探测账号或读档 |
+| --- | --- | --- | --- | --- |
+| 微信、抖音 | `platform` | `personal` | `personal` | 否 |
+| TapTap、B 站小游戏、默认 Sim | `required` | `personal` | 无 | 否 |
+| Capacitor 配置 AdMob | `required` | `ads` | `ads` | 是 |
+| CrazyGames、Newgrounds 配置 `analytics` 或显式设置 `privacy: 'required'` | `required` | `analytics` | 无 | 是 |
+| Lumio、Poki、YouTube Playables | `platform` | 无，宿主托管 | 无 | 是 |
+| 其他默认配置，含未接入 AdMob 的移动端和未启用外部统计的上述门户 | `none` | 无 | 无 | 是 |
+
+根入口导出 `PrivacyScope`、`PrivacyStatus`、`PrivacyPolicyConfig` 和纯函数 `privacyScopeOfFeature(feature)`。该函数与 `hub.privacy.scopeOf(feature)` 的映射相同。资料请求、云档、榜单、好友、聊天、相册保存和成就属于 `personal`，三种广告属于 `ads`，事件上报和刷新属于 `analytics`。其余能力返回 `null`，包括录屏、分享、本机存储、工作室、成长任务、加载和合规入口。
+
+`isScopeGated(scope)` 查询策略是否要求该域取得同意。`isScopeAllowed(scope)` 和 `isFeatureAllowed(feature)` 查询当前隐私状态是否放行，未接线的能力仍可能返回 `true`。用 `hub.describe(feature)` 判断实际接线、登录和授权入口。个人域保留原有直接调用、原生登录和手势授权契约，游戏在静默读档或主动发起涉及个人信息的业务流程前先检查策略。
+
+```ts
+// 在恢复本地偏好后同步当前玩家、当前隐私版本的决定。
+const privacy = hub.privacy;
+if (savedDecision === 'granted' || savedDecision === 'denied') privacy.restore(savedDecision);
+
+if ((privacy.consented || privacy.policy.allowAccountProbeBeforeConsent) && hub.canUse('cloudSave.read')) {
+  const save = await hub.cloudSave.read('main');
+  if (save.ok) restoreProgress(save.value);
+  else showSyncError(save.code);
+}
+
+// 玩家点击需要授权的功能时调用。保留资料按钮和原生广告的按需授权路径。
+async function openRanking() {
+  if (!hub.canUse('leaderboard.query')) return;
+  if (!privacy.isFeatureAllowed('leaderboard.query')) {
+    const decision = await privacy.request();
+    if (!decision.ok) return showError(decision.code);
+  }
+  const page = await hub.leaderboard.query({ board: 'best', kind: 'top', limit: 10 });
+  if (page.ok) showScores(page.value.entries);
+  else showError(page.code);
+}
+```
+
+没有受控域时 `status` 为 `not_required`，`restore` 不生效。其余情况从 `unknown` 开始。`restore` 接受 `granted`、`denied`、`unknown`，状态变化会触发 `hub.onChange`。`consented` 在 `not_required` 或 `granted` 时为真。Hub 不持久化玩家选择，释放连接后重置状态。切换玩家时由游戏同步对应的决定。
+
+`privacy.request()` 与 `compliance.privacy()` 使用同一个授权流程。原生接口优先，`required` 模式缺少原生接口时由发行入口提供 `HubOptions.compliance.privacy`。成功置为 `granted`，`user.denied_privacy` 或 `user.cancel` 置为 `denied`，网络超时等错误保留原状态。拒绝外部统计不会影响门户的原生云档或广告。
+
+未获同意的受控统计和手动授权广告返回 `need_consent`，调用失败码为 `user.denied_privacy`。用 `hub.canUse('ads.rewarded')` 判断激励入口，允许按需授权的广告可在 `unknown` 时展示入口。AdMob 首次展示走 UMP 和配置的 iOS ATT，并发请求共用原生流程。恢复本地同意态仍须通过原生检查，授权失败后可用 `privacy.request()` 重试。资料入口继续用 `hub.canRequest('profile')`，由玩家点击触发原生交互。
+
 ## 通用运行时与新增 API 速查
 
 | 入口 | 返回、订阅或参数 |
@@ -129,7 +176,7 @@ async function autosave(snapshot: import('@lumiogames/rhi').Json) {
 
 照片按钮改调 `media.saveImage`，社交按钮调用 `share.shareImage`。小游戏从玩家点击直接发起，首次拒绝相册权限后可打开系统设置再次授权。胶囊的 `passiveShare` 回调在转发时读取最新的标题、图片及邀请码。Web 门户填正式发行 `publicUrl`，未提供可用 URL 时复制返回失败。
 
-`uiHints.privacy` 分三档。`platform` 使用宿主授权或壳界面。`required` 时提供 `HubOptions.compliance.privacy`，已有原生合规接口时以原生为先。`none` 可直接进入游戏。CrazyGames 和 Newgrounds 配置外部统计后，授权成功才启用统计传输。玩家拒绝后仍可使用原生存档。
+保留 `uiHints.privacy` 作为界面提示，将按平台或启动方式拦截广告、统计的逻辑迁移到 [`hub.privacy`](#隐私策略与同意态)。本地测试可通过 `createSimDriver({ privacyPolicy: { gatedScopes: ['ads'], allowAccountProbeBeforeConsent: true } })` 模拟手动授权广告。
 
 KV 云档识别 `{revision,updatedAt,value}`、`{rev,updatedAt,data}`、`{rev,at,v}` 和 `{rev,at,data}`。读取保留历史 revision，下次带正确预期版本写入时升级格式。向 Toy、Heybox、CrazyGames、Newgrounds 提供 `decodeLegacyEnvelope(json,nativeSlot)` 可解码游戏自己的格式。损坏的档返回 `input.invalid` 并保留原文。读后写 KV 的跨设备并发取决于宿主，Devvit 使用 Redis 条件事务，Lumio 保留原生冲突快照。
 

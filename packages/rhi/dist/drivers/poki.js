@@ -1,5 +1,6 @@
 import { embeddedHints } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { shellPrivacy } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind } from '../internal/local.js';
 import { clipboard, copyLink, inviteFrom } from '../internal/share.js';
 import { gameplay } from '../internal/gameplay.js';
@@ -7,6 +8,7 @@ import { fail, ok } from '../result.js';
 export function createPokiDriver(options = {}) {
     return {
         id: 'poki',
+        privacyPolicy: shellPrivacy,
         nativeCommunityOnly: true,
         uiHints: { ...embeddedHints, shellHandlesPrivacy: true },
         externalAnalytics: false,

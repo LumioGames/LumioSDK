@@ -10,6 +10,7 @@ import {
   type StorageKind,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind, localHandlers } from '../internal/local.js';
 import { createRegionalAnalytics, type RegionalAnalyticsOptions } from '../analytics.js';
 import { storageHandlers } from '../internal/storage.js';
@@ -181,6 +182,7 @@ export interface HeyboxOptions {
 export function createHeyboxDriver(sdk: HeyboxSdk, options: HeyboxOptions = {}): Driver {
   return {
     id: 'heybox',
+    privacyPolicy: noPrivacyGate,
     exclusive: true,
     nativeCommunityOnly: true,
     externalAnalytics: options.mode === 'server',

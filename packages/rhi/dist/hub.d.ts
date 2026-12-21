@@ -1,4 +1,5 @@
-import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, GrowthSnapshot, GrowthTaskCheck, GrowthTaskKind, GrowthTaskTrigger, Json, MaybePromise, Middleware, Session, ShareImage, ShareLink, StudioCatalog, StudioCatalogMode, StudioDecision, StudioGameCard, StudioJumpReceipt, StudioOpenGameRequest, StudioProfile, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
+import type { AnalyticsEvent, AnalyticsTransport, AudioInterruption, Orientation, Region, RhiRuntime, ScoreExtra, SharePost, ViewportMetrics, BoardQuery, Capability, Channel, ChatListener, Clip, CommunityActions, CommunityDecision, CommunityEntryId, CommunityLink, CommunityPlacement, CommunityReceipt, CommunityTarget, Driver, Feature, GrowthSnapshot, GrowthTaskCheck, GrowthTaskKind, GrowthTaskTrigger, Json, MaybePromise, Middleware, PrivacyPolicyConfig, PrivacyScope, PrivacyStatus, Session, ShareImage, ShareLink, StudioCatalog, StudioCatalogMode, StudioDecision, StudioGameCard, StudioJumpReceipt, StudioOpenGameRequest, StudioProfile, SupportAuthorDecision, SupportAuthorOptions, SupportAuthorReceipt, UiHints, Unsubscribe } from './contract.js';
+import { privacyScopeOfFeature } from './internal/privacy.js';
 import { type StudioFetch } from './internal/studio.js';
 import { SaveCoalescer } from './reliability.js';
 import { type Failure, type Result } from './result.js';
@@ -20,6 +21,7 @@ export interface HubOptions {
     readonly region?: Region;
     readonly storagePrefix?: string;
     readonly privacy?: UiHints['privacy'];
+    readonly privacyPolicy?: Partial<PrivacyPolicyConfig>;
     readonly maxSaveBytes?: Readonly<Record<string, number>>;
     readonly localUnlockedIds?: (identity: Session) => MaybePromise<readonly string[]>;
     readonly analytics?: AnalyticsTransport;
@@ -39,6 +41,17 @@ export declare class RhiHub implements RhiRuntime {
     readonly driver: Driver;
     private readonly options;
     readonly uiHints: UiHints;
+    readonly privacy: Readonly<{
+        readonly policy: PrivacyPolicyConfig;
+        readonly status: PrivacyStatus;
+        readonly consented: boolean;
+        isScopeGated: (scope: PrivacyScope) => boolean;
+        isScopeAllowed: (scope: PrivacyScope) => boolean;
+        scopeOf: typeof privacyScopeOfFeature;
+        isFeatureAllowed: (feature: Feature) => boolean;
+        restore: (status: Exclude<PrivacyStatus, "not_required">) => void;
+        request: () => Promise<Result<void>>;
+    }>;
     constructor(driver: Driver, options?: HubOptions);
     init(): Promise<Result<void>>;
     dispose(): void;

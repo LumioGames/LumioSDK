@@ -1,5 +1,6 @@
 import { embeddedHints, } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { browserStorage, browserStorageKind, localHandlers } from '../internal/local.js';
 import { createRegionalAnalytics } from '../analytics.js';
 import { storageHandlers } from '../internal/storage.js';
@@ -45,6 +46,7 @@ async function hb(fn) {
 export function createHeyboxDriver(sdk, options = {}) {
     return {
         id: 'heybox',
+        privacyPolicy: noPrivacyGate,
         exclusive: true,
         nativeCommunityOnly: true,
         externalAnalytics: options.mode === 'server',

@@ -37,6 +37,9 @@ import type {
   MaybePromise,
   Middleware,
   Operation,
+  PrivacyPolicyConfig,
+  PrivacyScope,
+  PrivacyStatus,
   Session,
   ShareImage,
   ShareLink,
@@ -58,6 +61,7 @@ import { RuntimeState } from './internal/runtime-state.js';
 import { EventList } from './internal/events.js';
 import { AccountAchievements } from './internal/achievements.js';
 import { Lifetime } from './internal/lifetime.js';
+import { privacyScopeOfFeature, resolvePrivacyPolicy } from './internal/privacy.js';
 import { openCommunity, resolveCommunityDecision } from './internal/community.js';
 import {
   fetchRemoteStudioCatalog,
@@ -85,6 +89,7 @@ export interface HubOptions {
   readonly region?: Region;
   readonly storagePrefix?: string;
   readonly privacy?: UiHints['privacy'];
+  readonly privacyPolicy?: Partial<PrivacyPolicyConfig>;
   readonly maxSaveBytes?: Readonly<Record<string, number>>;
   readonly localUnlockedIds?: (identity: Session) => MaybePromise<readonly string[]>;
   readonly analytics?: AnalyticsTransport;
@@ -112,6 +117,7 @@ const stateCode = {
 const offline: Session = Object.freeze({ connected: false, signedIn: false, playerId: null, profile: null });
 export class RhiHub implements RhiRuntime {
   readonly uiHints: UiHints;
+  readonly privacy;
   #live?: Connection;
   #controller?: Lifetime;
   #starting?: Promise<Result<void>>;
@@ -124,6 +130,7 @@ export class RhiHub implements RhiRuntime {
   #achievements = this.#accountAchievements();
   #pending = new Map<string | null, Set<string>>();
   #eligible = false;
+  #privacyStatus: PrivacyStatus;
   #analyticsConsent = false;
   #reconciled: Promise<Result<readonly string[]>> = Promise.resolve(ok([]));
   #changes = new EventList<[]>();
@@ -142,14 +149,10 @@ export class RhiHub implements RhiRuntime {
     readonly driver: Driver,
     private readonly options: HubOptions = {},
   ) {
-    const privacy =
-      driver.uiHints.shellHandlesPrivacy || driver.uiHints.privacy === 'platform'
-        ? 'platform'
-        : (options.privacy ??
-          (driver.privacyForExternalAnalytics && options.analytics
-            ? 'required'
-            : (driver.uiHints.privacy ?? 'none')));
-    this.uiHints = Object.freeze({ ...driver.uiHints, privacy });
+    const policy = resolvePrivacyPolicy(driver, options);
+    this.uiHints = Object.freeze({ ...driver.uiHints, privacy: policy.mode });
+    this.#privacyStatus = policy.gatedScopes.length ? 'unknown' : 'not_required';
+    this.privacy = this.#createPrivacy(policy);
     this.#defaultLanguage = (
       options.fallbackLocale ||
       (options.region === 'cn'
@@ -159,6 +162,42 @@ export class RhiHub implements RhiRuntime {
           : globalThis.document?.documentElement?.lang || globalThis.navigator?.language || 'en')
     ).replace(/_/g, '-');
     this.#locale = this.#defaultLanguage;
+  }
+  #createPrivacy(policy: PrivacyPolicyConfig) {
+    const hub = this;
+    const isScopeGated = (scope: PrivacyScope) => policy.gatedScopes.includes(scope);
+    const isScopeAllowed = (scope: PrivacyScope) =>
+      !isScopeGated(scope) || (scope === 'analytics' ? this.#analyticsConsent : this.#privacyStatus === 'granted');
+    return Object.freeze({
+      get policy() {
+        return policy;
+      },
+      get status() {
+        return hub.#privacyStatus;
+      },
+      get consented() {
+        return hub.#privacyStatus === 'not_required' || hub.#privacyStatus === 'granted';
+      },
+      isScopeGated,
+      isScopeAllowed,
+      scopeOf: privacyScopeOfFeature,
+      isFeatureAllowed: (feature: Feature) => {
+        const scope = privacyScopeOfFeature(feature);
+        return scope === null || isScopeAllowed(scope);
+      },
+      restore: (status: Exclude<PrivacyStatus, 'not_required'>) => {
+        if (!policy.gatedScopes.length || status === this.#privacyStatus) return;
+        // Persisted input from JavaScript cannot opt a gated platform out of consent.
+        if (status !== 'granted' && status !== 'denied' && status !== 'unknown') return;
+        this.#setPrivacyStatus(status);
+        this.#changes.emit();
+      },
+      request: () => this.compliance.privacy(),
+    });
+  }
+  #setPrivacyStatus(status: PrivacyStatus) {
+    this.#privacyStatus = status;
+    this.#analyticsConsent = status === 'granted';
   }
   #setLocale = (value?: string | null) => {
     const next = (value?.trim() || this.#defaultLanguage).replace(/_/g, '-');
@@ -264,9 +303,31 @@ export class RhiHub implements RhiRuntime {
     this.#closed = false;
     const controller = (this.#controller = new Lifetime());
     const { signal } = controller;
+    const privacy = this.privacy;
     const context: DriverContext = {
       signal,
       region: this.options.region,
+      privacy: {
+        policy: privacy.policy,
+        get status() {
+          return privacy.status;
+        },
+        request: () => signal.aborted ? Promise.resolve(fail('session.disposed')) : privacy.request(),
+        restore: (status) => {
+          if (!signal.aborted) privacy.restore(status);
+        },
+        whenAccountProbeAllowed: (probe) => {
+          if (signal.aborted) return;
+          if (privacy.policy.allowAccountProbeBeforeConsent || privacy.consented) return probe();
+          const stop = this.onChange(() => {
+            if (!signal.aborted && privacy.consented) {
+              stop();
+              probe();
+            }
+          });
+          context.onCleanup(stop);
+        },
+      },
       setViewport: (metrics, orientation) => {
         if (!signal.aborted) this.#runtime.setViewport(metrics, orientation);
       },
@@ -345,7 +406,7 @@ export class RhiHub implements RhiRuntime {
     this.#controller = undefined;
     this.#starting = undefined;
     this.#live = undefined;
-    this.#analyticsConsent = false;
+    this.#setPrivacyStatus(this.privacy.policy.gatedScopes.length ? 'unknown' : 'not_required');
     this.#releaseChat();
     controller?.abort();
     this.#resetAccount();
@@ -359,6 +420,15 @@ export class RhiHub implements RhiRuntime {
   }
   describe(feature: Feature, query?: BoardQuery): Capability {
     return this.#describe(feature, query && { ...query, board: this.#nativeId('leaderboards', query.board) });
+  }
+  #privacyGate(feature: Feature): Capability | undefined {
+    // Personal operations retain their native login, gesture and capability checks.
+    const scope = privacyScopeOfFeature(feature);
+    if (
+      (scope === 'analytics' && !this.privacy.isScopeAllowed('analytics')) ||
+      (scope === 'ads' && !this.privacy.isScopeAllowed('ads') && !this.privacy.policy.autoPromptScopes.includes('ads'))
+    )
+      return { state: 'need_consent', code: 'user.denied_privacy' };
   }
   #describe(feature: Feature, query?: BoardQuery): Capability {
     if (this.options.disabled?.includes(feature)) return { state: 'off' };
@@ -383,13 +453,11 @@ export class RhiHub implements RhiRuntime {
       Object.keys(this.options.community ?? {}).some((k) => k !== 'openUrl' || this.uiHints.allowsPopups)
     )
       return { state: 'available' };
-    if (this.#analytics && feature === 'analytics.track') {
-      if (this.uiHints.privacy === 'required' && !this.#analyticsConsent)
-        return { state: 'need_consent', code: 'user.denied_privacy' };
-      return { state: 'available' };
-    }
     if (this.#analytics && feature === 'analytics.flush')
       return { state: 'not_wired', reason: 'Managed by the configured analytics transport' };
+    const blocked = this.#privacyGate(feature);
+    if (blocked) return blocked;
+    if (this.#analytics && feature === 'analytics.track') return { state: 'available' };
     const detail = live.describe?.(feature, query);
     if (detail) return detail;
     if (feature === 'session' || feature === 'locale') return { state: 'available' };
@@ -456,6 +524,9 @@ export class RhiHub implements RhiRuntime {
         const ready = await gate;
         if (live !== this.#live) return fail('session.changed');
         if (!ready.ok) return ready;
+        // Consent may have been withdrawn while the driver was preparing the operation.
+        const blocked = this.#privacyGate(feature);
+        if (blocked) return this.#blocked(blocked);
         epoch = this.#epoch;
       }
       let handler: Handler<K> | undefined = live.handlers[feature];
@@ -480,10 +551,6 @@ export class RhiHub implements RhiRuntime {
           })
         : await call(...args);
       if (live !== this.#live || (accountBound && epoch !== this.#epoch)) return fail('session.changed');
-      if (feature === 'compliance.privacy') {
-        this.#analyticsConsent = result.ok;
-        this.#changes.emit();
-      }
       return result;
     };
     let next = invoke;
@@ -492,11 +559,18 @@ export class RhiHub implements RhiRuntime {
       const inner = next;
       next = () => middleware(ctx, inner);
     }
+    let result: Result<Value<K>>;
     try {
-      return await next();
+      result = await next();
     } catch (error) {
-      return mapError(error);
+      result = mapError(error);
     }
+    if (feature === 'compliance.privacy' && live && live === this.#live && this.privacy.policy.gatedScopes.length) {
+      if (result.ok) this.#setPrivacyStatus('granted');
+      else if (result.code === 'user.denied_privacy' || result.code === 'user.cancel') this.#setPrivacyStatus('denied');
+      this.#changes.emit();
+    }
+    return result;
   }
   #releaseChat() {
     const stop = this.#stopChat;

@@ -10,6 +10,7 @@ export function createCrazyGamesDriver(options = {}) {
         id: 'crazygames',
         nativeCommunityOnly: true,
         privacyForExternalAnalytics: true,
+        privacyPolicy: { gatedScopes: ['analytics'], autoPromptScopes: [], allowAccountProbeBeforeConsent: true },
         uiHints: embeddedHints,
         async connect(ctx) {
             const sdk = options.sdk ?? Reflect.get(globalThis, 'CrazyGames')?.SDK;

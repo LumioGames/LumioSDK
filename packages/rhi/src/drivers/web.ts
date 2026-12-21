@@ -6,6 +6,7 @@ import {
   type UiHints,
 } from '../contract.js';
 import { browserRuntime } from '../internal/browser-runtime.js';
+import { noPrivacyGate, shellPrivacy } from '../internal/privacy.js';
 import { allowsDownload, downloadHandler, type SaveImage } from '../internal/download.js';
 import { browserStorage, browserStorageKind, localHandlers, memoryStorage } from '../internal/local.js';
 import { clipboard, copyLink, inviteFrom, publicLink, type CopyText } from '../internal/share.js';
@@ -39,6 +40,7 @@ export function createWebDriver(options: WebOptions = {}): Driver {
   };
   return {
     id: 'web',
+    privacyPolicy: shell ? shellPrivacy : hints.privacy ? { mode: hints.privacy } : noPrivacyGate,
     uiHints: shell ? { ...embeddedHints, shellHandlesPrivacy: true } : hints,
     exclusive: shell,
     nativeCommunityOnly: shell,

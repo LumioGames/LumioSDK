@@ -2,6 +2,7 @@ import { embeddedHints, } from '../contract.js';
 import { browserRuntime, listen } from '../internal/browser-runtime.js';
 import { localHandlers, memoryStorage } from '../internal/local.js';
 import { mobileAds } from '../internal/mobile-ads.js';
+import { noPrivacyGate } from '../internal/privacy.js';
 import { publicLink } from '../internal/share.js';
 import { isValidHttpUrl } from '../internal/community.js';
 import { readSearchParams } from '../internal/studio.js';
@@ -12,14 +13,18 @@ export function createCapacitorMobileDriver(options = {}) {
     const cap = Reflect.get(globalThis, 'Capacitor');
     const platform = options.platform ?? cap?.getPlatform?.();
     const p = options.plugins ?? cap?.Plugins;
+    const privacyPolicy = p?.AdMob
+        ? { mode: 'required', gatedScopes: ['ads'], autoPromptScopes: ['ads'], allowAccountProbeBeforeConsent: true }
+        : noPrivacyGate;
     const memory = memoryStorage();
     return {
         id: 'capacitor-mobile',
+        privacyPolicy,
         uiHints: {
             ...embeddedHints,
             shellControlsFullscreen: !p?.Fullscreen,
             allowsPopups: !!p?.Browser,
-            privacy: p?.AdMob ? 'required' : 'none',
+            privacy: privacyPolicy.mode,
         },
         async connect(ctx) {
             if (!p || (platform !== 'ios' && platform !== 'android'))
