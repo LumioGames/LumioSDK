@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ok } from '@lumiogames/rhi';
+import { fail, ok } from '@lumiogames/rhi';
 import { createWechatDriver } from '@lumiogames/rhi/drivers/wechat';
 import { createDouyinDriver } from '@lumiogames/rhi/drivers/douyin';
 import { createTaptapDriver } from '@lumiogames/rhi/drivers/taptap';
@@ -740,6 +740,42 @@ test('WeChat profile checks privacy before UserInfoButton and reads getUserInfo 
   assert.deepEqual(await grantedHub.profile.requestProfile(), ok({ nickname: '老街坊', avatarUrl: 'https://wx/a.png' }));
   assert.equal(buttons, 0);
   assert.equal(grantedHub.availability('profile'), 'available');
+});
+
+test('WeChat profile requests distinguish player cancellations from replies without a nickname', async (t) => {
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  let tap;
+  const hub = await start(t, createWechatDriver({
+    namespace: { createUserInfoButton: () => ({ onTap(fn) { tap = fn; }, destroy() {} }) },
+  }));
+  const request = (reply) => {
+    const pending = hub.profile.requestProfile();
+    tap(reply);
+    return pending;
+  };
+  for (const errMsg of [
+    'getUserInfo:fail auth deny', 'getUserInfo:fail:auth deny', 'user denied',
+    'AUTH_DENIED', 'getUserInfo:fail cancel', 'user refused', '用户拒绝',
+  ]) {
+    assert.deepEqual(await request({ errMsg }), fail('user.cancel', errMsg));
+  }
+  assert.deepEqual(warnings, []);
+  const unavailable = [
+    { errMsg: 'getUserInfo:fail privacy permission is not authorized' },
+    { errMsg: 'getUserInfo:fail api scope is not declared in the privacy agreement' },
+    { errMsg: 'getUserInfo:ok' },
+    { userInfo: { nickName: '' } },
+    { errMsg: '' },
+    {},
+  ];
+  for (const reply of unavailable) {
+    assert.deepEqual(await request(reply), fail('platform.not_granted', reply.errMsg));
+  }
+  assert.deepEqual(warnings, unavailable.map(({ errMsg }) => [
+    '[rhi:minigame] profile authorization unavailable:', errMsg ?? 'missing userInfo',
+  ]));
+  assert.equal(hub.profile.get(), null);
 });
 
 test('WeChat open-data probes usable shared canvas, forwards shareTicket, and supports openDataScale 1:1 blit', async (t) => {

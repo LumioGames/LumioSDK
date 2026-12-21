@@ -226,8 +226,19 @@ test('profile tap updates identity and restores personal consent before notifyin
   assert.equal(hub.session.signedIn, true);
   assert.deepEqual(hub.profile.get(), profile);
   buttons[0].tap({ errMsg: 'user denied' });
-  assert.deepEqual(replies[1], [fail('platform.not_granted', 'user denied'), profile, 'granted']);
+  assert.deepEqual(replies[1], [fail('user.cancel', 'user denied'), profile, 'granted']);
   assert.deepEqual(calls, ['login']);
+});
+
+test('a session listener can clear a profile hotspot before the tap result is delivered', async (t) => {
+  const { namespace, buttons } = host();
+  const hub = await start(t, createWechatDriver({ namespace }));
+  const replies = [];
+  hub.nativeHotspots.sync([{ kind: 'profile', rect, onTrigger: (r) => replies.push(r) }]);
+  hub.onSessionChange(() => hub.nativeHotspots.clear());
+  buttons[0].tap({ userInfo: { nickName: 'Player' } });
+  assert.equal(hub.session.profile.nickname, 'Player');
+  assert.deepEqual(replies, []);
 });
 
 test('a profile grant does not restore consent when only an unrelated scope is gated', async (t) => {
@@ -301,9 +312,61 @@ test('profile privacy refusal, missing user scope and retry hints remain distinc
   delete namespace.getSetting;
   buttons[0].tap({ errMsg: '104' });
   await frame();
-  assert.deepEqual(replies.shift(), fail('platform.not_granted', '104'));
+  assert.deepEqual(replies.shift(), fail('platform.not_granted', 'privacy_granted_retry_profile'));
   assert.deepEqual(calls, ['prompt', 'prompt', 'settings', 'prompt']);
   assert.equal(hub.session.profile, null);
+});
+
+test('WeChat privacy errors give a profile retry hint after consent when scope.userInfo is missing', async (t) => {
+  const { namespace, buttons } = host();
+  const calls = [];
+  namespace.requirePrivacyAuthorize = ({ success }) => { calls.push('privacy'); success({}); };
+  namespace.getSetting = ({ success }) => {
+    calls.push('settings');
+    success({ authSetting: { 'scope.userInfo': false } });
+  };
+  namespace.getUserInfo = ({ success }) => { calls.push('unexpected read'); success({}); };
+  const hub = await start(t, createWechatDriver({ namespace }));
+  const replies = [];
+  hub.nativeHotspots.sync([{ kind: 'profile', rect, onTrigger: (r) => replies.push(r) }]);
+  buttons[0].tap({ errMsg: 'getUserInfo:fail privacy permission is not authorized' });
+  await frame();
+  assert.deepEqual(calls, ['privacy', 'settings']);
+  assert.equal(hub.privacy.status, 'granted');
+  assert.deepEqual(replies, [fail('platform.not_granted', 'privacy_granted_retry_profile')]);
+});
+
+test('undeclared WeChat profile scopes and player cancellations never prompt for privacy', async (t) => {
+  const { namespace, buttons } = host();
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args));
+  let prompts = 0;
+  namespace.requirePrivacyAuthorize = ({ success }) => { prompts++; success({}); };
+  const hub = await start(t, createWechatDriver({ namespace }));
+  const replies = [];
+  hub.nativeHotspots.sync([{ kind: 'profile', rect, onTrigger: (r) => replies.push(r) }]);
+  const undeclared = ['getUserInfo:fail api scope is not declared in the privacy agreement', 'errno 112'];
+  const cancelled = ['getUserInfo:fail auth deny', 'getUserInfo:fail cancel'];
+  for (const errMsg of [...undeclared, ...cancelled]) buttons[0].tap({ errMsg });
+  await frame();
+  assert.equal(prompts, 0);
+  assert.equal(hub.privacy.status, 'unknown');
+  assert.deepEqual(replies, [
+    ...undeclared.map((msg) => fail('platform.not_granted', msg)),
+    ...cancelled.map((msg) => fail('user.cancel', msg)),
+  ]);
+  assert.deepEqual(warnings, undeclared.map((msg) => ['[rhi:minigame] profile authorization unavailable:', msg]));
+});
+
+test('profile hotspots without a nickname still report platform failures when console.warn throws', async (t) => {
+  const { namespace, buttons } = host();
+  t.mock.method(console, 'warn', () => { throw new Error('console unavailable'); });
+  const hub = await start(t, createWechatDriver({ namespace }));
+  const replies = [];
+  hub.nativeHotspots.sync([{ kind: 'profile', rect, onTrigger: (r) => replies.push(r) }]);
+  buttons[0].tap({ errMsg: 'getUserInfo:ok' });
+  buttons[0].tap({});
+  assert.deepEqual(replies, [fail('platform.not_granted', 'getUserInfo:ok'), fail('platform.not_granted')]);
 });
 
 test('hidden, replaced and disposed profile buttons cannot deliver stale native results', async (t) => {
@@ -340,7 +403,7 @@ test('hidden, replaced and disposed profile buttons cannot deliver stale native 
   assert.deepEqual(replies, []);
 });
 
-test('clearing a pending profile hotspot prevents a later settings response from starting a user info read', async (t) => {
+test('clearing a pending profile hotspot prevents a late user info read or retry hint', async (t) => {
   const { namespace } = host();
   let tap, allow, reads = 0;
   namespace.createUserInfoButton = () => ({ onTap(fn) { tap = fn; }, destroy() {} });
@@ -348,11 +411,13 @@ test('clearing a pending profile hotspot prevents a later settings response from
   namespace.getSetting = ({ success }) => { allow = success; };
   namespace.getUserInfo = ({ success }) => { reads++; success({}); };
   const hub = await start(t, createWechatDriver({ namespace }));
-  hub.nativeHotspots.sync([{ kind: 'profile', rect }]);
+  const replies = [];
+  hub.nativeHotspots.sync([{ kind: 'profile', rect, onTrigger: (r) => replies.push(r) }]);
   tap({ errMsg: 'privacy' });
   await frame();
   hub.nativeHotspots.clear();
   allow({ authSetting: { 'scope.userInfo': true } });
   await frame();
   assert.equal(reads, 0);
+  assert.deepEqual(replies, []);
 });

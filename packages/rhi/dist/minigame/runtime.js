@@ -305,9 +305,19 @@ export function nativeButton(rt, method, extra = {}, behavior = {}) {
         }
     });
 }
+const profileDeclinePattern = /(?:auth|user)[\s:_-]*den(?:y|ied)|cancel|refus|拒绝/i;
 function finishProfile(rt, reply) {
-    if (!reply?.userInfo?.nickName)
+    if (!reply?.userInfo?.nickName) {
+        if (profileDeclinePattern.test(reply?.errMsg ?? ''))
+            return fail('user.cancel', reply?.errMsg);
+        try {
+            console.warn('[rhi:minigame] profile authorization unavailable:', reply?.errMsg ?? 'missing userInfo');
+        }
+        catch {
+            // Ignore runtimes without a writable console.
+        }
         return fail('platform.not_granted', reply?.errMsg);
+    }
     const profile = {
         nickname: reply.userInfo.nickName,
         avatarUrl: reply.userInfo.avatarUrl || null,
@@ -384,28 +394,31 @@ async function tapHotspot(rt, kind, entry, reply) {
         return target.onTrigger?.(ok({ action: kind }));
     const consent = rt.ctx.privacy;
     const gated = consent && consent.policy.gatedScopes.includes('personal');
+    const errMsg = reply?.errMsg ?? '';
     if (!reply?.userInfo?.nickName &&
         rt.has('requirePrivacyAuthorize') &&
-        (/privacy|104|not authorized/i.test(reply?.errMsg ?? '') || (gated && consent.status !== 'granted'))) {
+        !profileDeclinePattern.test(errMsg) &&
+        !/not declared|\b112\b/i.test(errMsg) &&
+        (/privacy|104|not authorized/i.test(errMsg) || (gated && consent.status !== 'granted'))) {
         const privacy = autoPromptPrivacy(rt.ctx, 'personal');
         const priv = await (privacy ? privacy.request() : rt.call('requirePrivacyAuthorize'));
-        if (entry.target !== target)
+        if (entry.target !== target || rt.ctx.signal.aborted)
             return;
         if (!priv.ok)
             return target.onTrigger?.(fail('user.denied_privacy', priv.detail));
         const info = rt.has('getSetting') && rt.has('getUserInfo')
             ? await authorizedUserInfo(rt, { withCredentials: false }, () => entry.target === target)
             : undefined;
-        if (entry.target !== target)
+        if (entry.target !== target || rt.ctx.signal.aborted)
             return;
         if (!info)
-            return target.onTrigger?.(fail('platform.not_granted', reply?.errMsg ?? 'privacy_granted_retry_profile'));
+            return target.onTrigger?.(fail('platform.not_granted', 'privacy_granted_retry_profile'));
         reply = info;
     }
     const result = finishProfile(rt, reply);
     if (result.ok && gated && consent.status !== 'granted')
         consent.restore('granted');
-    if (!rt.ctx.signal.aborted)
+    if (entry.target === target && !rt.ctx.signal.aborted)
         target.onTrigger?.(result);
 }
 /** Manage one transparent overlay per supported kind, independent of the temporary nativeButton prompt. */
